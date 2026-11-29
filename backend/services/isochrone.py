@@ -11,10 +11,11 @@ logger = logging.getLogger(__name__)
 
 GLOBAL_GRID_SPACING_DEGREES = 0.02
 
-@cache_response(ttl_seconds=2592000, prefix="isochrone")
-async def get_isochrone_polygon(lat: float, lon: float, drive_time_minutes: int) -> dict:
-    url = "https://api.openrouteservice.org/v2/isochrones/driving-car"
+ORS_ISOCHRONE_URL = "https://api.heigit.org/openrouteservice/v2/isochrones/driving-car"
 
+# Raises on failure so that only successful isochrones are cached.
+@cache_response(ttl_seconds=2592000, prefix="isochrone")
+async def fetch_isochrone_polygon(lat: float, lon: float, drive_time_minutes: int) -> dict:
     headers = {
         "Authorization": settings.openroute_api_key,
         "Content-Type": "application/json"
@@ -25,15 +26,18 @@ async def get_isochrone_polygon(lat: float, lon: float, drive_time_minutes: int)
         "range": [drive_time_minutes * 60],
         "range_type": "time"
     }
+    async with httpx.AsyncClient() as client:
+        response = await client.post(ORS_ISOCHRONE_URL, json=body, headers=headers, timeout=30.0)
+        response.raise_for_status()
+        data = response.json()
+
+    coords = data["features"][0]["geometry"]["coordinates"][0]
+
+    return {"coordinates": coords}
+
+async def get_isochrone_polygon(lat: float, lon: float, drive_time_minutes: int) -> dict:
     try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, json=body, headers=headers, timeout=30.0)
-            response.raise_for_status()
-            data = response.json()
-
-        coords = data["features"][0]["geometry"]["coordinates"][0]
-
-        return {"coordinates": coords}
+        return await fetch_isochrone_polygon(lat, lon, drive_time_minutes)
     except Exception as e:
         logger.error(f"Error getting isochrone, falling back to point polygon: {e}")
         import traceback
