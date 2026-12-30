@@ -313,7 +313,8 @@ async def get_cache_stats() -> dict:
             "connected_clients": info.get("connected_clients"),
             "total_keys": total_keys,
         }
-    except Exception as e:
-        stats["redis"] = {"status": "error", "message": str(e)}
+    except Exception:
+        logger.exception("Error retrieving Redis cache stats")
+        stats["redis"] = {"status": "error", "message": "Unable to retrieve cache stats"}
 
     return stats

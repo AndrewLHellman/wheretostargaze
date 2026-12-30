@@ -93,12 +93,17 @@ describe('/api/astro route rounding and caching', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { GET } = await import('./route')
 
-    // 1) USNO 503 -> 500 response, not cached
+    // 1) USNO 503 -> 500 response, not cached, generic error message without leaking raw error
     const resErr = await GET(new NextRequest('http://localhost:3000/api/astro?lat=38.95&lon=-92.33&mode=tonight'))
     expect(resErr.status).toBe(500)
     expect(resErr.headers.get('Cache-Control')).toBeNull()
+    const errBody = await resErr.json()
+    expect(errBody).toEqual({ error: 'Internal server error' })
+    expect(JSON.stringify(errBody)).not.toContain('USNO 503')
+    expect(consoleErrorSpy).toHaveBeenCalled()
 
     // 2) USNO empty sundata -> empty events, not cached
     const resEmpty = await GET(new NextRequest('http://localhost:3000/api/astro?lat=38.95&lon=-92.33&mode=tonight'))

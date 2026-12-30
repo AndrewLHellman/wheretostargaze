@@ -9,6 +9,7 @@ import redis.asyncio as aioredis
 from fastapi.testclient import TestClient
 
 import cache
+from config import settings
 from main import app
 from services.cloud_cover import _get_cloud_cover_cached
 from services.isochrone import fetch_isochrone_polygon
@@ -188,8 +189,9 @@ async def test_async_cache_propagates_function_exception_without_caching():
     assert cache.cache_stats.get_stats()["errors"] == 0
 
 
-def test_disconnected_fallback_without_lifespan():
+def test_disconnected_fallback_without_lifespan(monkeypatch):
     """TestClient(app) without lifespan leaves redis_client=None and serves uncached responses."""
+    monkeypatch.setattr(settings, "enable_debug_endpoints", True)
     client = TestClient(app)
 
     health_resp = client.get("/health")
@@ -203,7 +205,8 @@ def test_disconnected_fallback_without_lifespan():
     assert data["redis"] == {"status": "disconnected"}
 
 
-def test_fastapi_lifespan_initializes_and_closes_redis():
+def test_fastapi_lifespan_initializes_and_closes_redis(monkeypatch):
+    monkeypatch.setattr(settings, "enable_debug_endpoints", True)
     fake_redis = FakeAsyncRedis()
 
     with (
@@ -292,7 +295,8 @@ async def test_get_cache_stats_connected_disconnected_and_error():
 
     errored = await cache.get_cache_stats()
     assert errored["redis"]["status"] == "error"
-    assert "boom" in errored["redis"]["message"]
+    assert errored["redis"]["message"] == "Unable to retrieve cache stats"
+    assert "boom" not in errored["redis"]["message"]
 
 
 @pytest.mark.asyncio
