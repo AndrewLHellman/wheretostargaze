@@ -37,6 +37,22 @@ export function buildMarkerSvg(iconName: MarkerIconName, size: number, color: st
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${safeSize}" height="${safeSize}" viewBox="0 0 24 24" fill="none" stroke="${safeColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-${iconName}" aria-hidden="true">${inner}</svg>`
 }
 
+export function buildMarkerButtonHtml(
+  iconName: MarkerIconName,
+  size: number,
+  color: string,
+  ariaLabel = 'Map marker',
+  selected = false,
+  markerKey?: string,
+): string {
+  const safeAriaLabel = escapeSvgAttribute(ariaLabel)
+  const pressedAttr = selected ? ' aria-pressed="true"' : ' aria-pressed="false"'
+  const selectedClass = selected ? ' lucide-marker-btn--selected' : ''
+  const keyAttr = markerKey ? ` data-spot-marker-key="${escapeSvgAttribute(markerKey)}"` : ''
+  const svg = buildMarkerSvg(iconName, size, color)
+  return `<button type="button" class="lucide-marker-btn${selectedClass}" aria-label="${safeAriaLabel}"${pressedAttr}${keyAttr}>${svg}</button>`
+}
+
 const iconCache = new Map<string, L.DivIcon>()
 
 export function clearIconCache(): void {
@@ -49,13 +65,16 @@ function getDivIcon(
   color: string,
   align: Align,
   anchor?: PointTuple,
+  ariaLabel = 'Map marker',
+  selected = false,
+  markerKey?: string,
 ): L.DivIcon {
   const anchorKey = anchor ? `${anchor[0]},${anchor[1]}` : ''
-  const cacheKey = `${iconName}|${size}|${color}|${align}|${anchorKey}`
+  const cacheKey = `${iconName}|${size}|${color}|${align}|${anchorKey}|${ariaLabel}|${selected ? '1' : '0'}|${markerKey ?? ''}`
   const cached = iconCache.get(cacheKey)
   if (cached) return cached
 
-  const html = buildMarkerSvg(iconName, size, color)
+  const html = buildMarkerButtonHtml(iconName, size, color, ariaLabel, selected, markerKey)
 
   // Map alignment strings to iconAnchor coordinates
   const anchors: Record<Align, [number, number]> = {
@@ -90,6 +109,9 @@ type Props = {
   onRightClick?: () => void
   onClick?: () => void
   icon?: MarkerIconName
+  ariaLabel?: string
+  selected?: boolean
+  markerKey?: string
 }
 
 export default function LucideMarker({
@@ -101,6 +123,9 @@ export default function LucideMarker({
   onRightClick,
   onClick,
   icon = 'flag-triangle-right',
+  ariaLabel = 'Map marker',
+  selected = false,
+  markerKey,
   children,
 }: PropsWithChildren<Props>) {
   const anchorX = anchor?.[0]
@@ -109,13 +134,14 @@ export default function LucideMarker({
   const leafletIcon = useMemo(() => {
     const resolvedAnchor: PointTuple | undefined =
       anchorX !== undefined && anchorY !== undefined ? [anchorX, anchorY] : undefined
-    return getDivIcon(icon, size, color, align, resolvedAnchor)
-  }, [icon, size, color, align, anchorX, anchorY])
+    return getDivIcon(icon, size, color, align, resolvedAnchor, ariaLabel, selected, markerKey)
+  }, [icon, size, color, align, anchorX, anchorY, ariaLabel, selected, markerKey])
 
   return (
     <Marker
       position={position}
       icon={leafletIcon}
+      keyboard={false}
       eventHandlers={{
         contextmenu: e => {
           e.originalEvent.preventDefault() // prevent browser menu

@@ -26,7 +26,7 @@ vi.mock('react-leaflet', () => ({
   },
 }))
 
-import LucideMarker, { buildMarkerSvg, clearIconCache } from './LucideMarker'
+import LucideMarker, { buildMarkerButtonHtml, buildMarkerSvg, clearIconCache } from './LucideMarker'
 
 describe('LucideMarker', () => {
   beforeEach(() => {
@@ -116,5 +116,39 @@ describe('LucideMarker', () => {
     handlers.contextmenu({ originalEvent: { preventDefault } })
     expect(preventDefault).toHaveBeenCalledTimes(1)
     expect(onRightClick).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders a native accessible button inside L.divIcon with aria-label, aria-pressed, and aria-hidden SVG', () => {
+    const html = buildMarkerButtonHtml(
+      'telescope',
+      28,
+      '#ffffffff',
+      'Inspect O\'Brien\'s "Dark" Sky, score 0.91',
+      true,
+      '38.94,-92.32,spot',
+    )
+
+    expect(html).toContain('<button type="button"')
+    expect(html).toContain('class="lucide-marker-btn lucide-marker-btn--selected"')
+    expect(html).toContain('aria-label="Inspect O&#39;Brien&#39;s &quot;Dark&quot; Sky, score 0.91"')
+    expect(html).toContain('aria-pressed="true"')
+    expect(html).toContain('data-spot-marker-key="38.94,-92.32,spot"')
+    expect(html).toContain('aria-hidden="true"')
+
+    render(
+      <LucideMarker
+        position={[38.94, -92.32]}
+        icon='telescope'
+        ariaLabel='Inspect Rock Bridge, score 0.89'
+        selected={false}
+      />,
+    )
+
+    const markerProps = markerRenderSpy.mock.calls[0][0]
+    expect(markerProps.keyboard).toBe(false)
+    const iconOptions = divIconMock.mock.calls[0][0]
+    expect(iconOptions.html).toContain('<button type="button"')
+    expect(iconOptions.html).toContain('aria-label="Inspect Rock Bridge, score 0.89"')
+    expect(iconOptions.html).toContain('aria-pressed="false"')
   })
 })

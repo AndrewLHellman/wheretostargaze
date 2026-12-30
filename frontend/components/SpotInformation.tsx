@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { X, MapPin, Star, Navigation, Telescope } from 'lucide-react'
 import { RecommendedSpot } from '@/lib/types'
 
@@ -31,6 +31,24 @@ export default function SpotInformation({ spot, onClose }: SpotInformationProps)
   const [celestialBodies, setCelestialBodies] = useState<Record<string, CelestialBody>>({})
   const [loading, setLoading] = useState(true)
   const isMobile = useIsMobile()
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    closeButtonRef.current?.focus()
+  }, [spot.lat, spot.lon, spot.name, isMobile])
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        onClose()
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown, true)
+    return () => document.removeEventListener('keydown', handleKeyDown, true)
+  }, [onClose])
 
   useEffect(() => {
     const fetchAstronomy = async () => {
@@ -54,8 +72,12 @@ export default function SpotInformation({ spot, onClose }: SpotInformationProps)
 
   // Desktop drawer layout (old behavior)
   const Desktop = (
-    <div className='fixed top-0 right-0 z-[1000] bg-[#1f2230] shadow-2xl p-6 w-96 h-screen overflow-y-auto border-l border-purple-500/30'>
-      <Header title={spot.name} onClose={onClose} />
+    <div
+      role='dialog'
+      aria-label={`${spot.name} details`}
+      className='fixed top-0 right-0 z-[1000] bg-[#1f2230] shadow-2xl p-6 w-96 h-screen overflow-y-auto border-l border-purple-500/30'
+    >
+      <Header title={spot.name} onClose={onClose} closeButtonRef={closeButtonRef} />
       <Content spot={spot} loading={loading} celestialBodies={celestialBodies} />
     </div>
   )
@@ -66,14 +88,18 @@ export default function SpotInformation({ spot, onClose }: SpotInformationProps)
       {/* overlay */}
       <div className='fixed inset-0 z-[1000] bg-black/40' onClick={onClose} aria-hidden />
       {/* sheet */}
-      <div className='fixed left-0 right-0 bottom-0 z-[1001] rounded-t-2xl bg-[#1f2230] border-t border-white/10 shadow-2xl'>
+      <div
+        role='dialog'
+        aria-label={`${spot.name} details`}
+        className='fixed left-0 right-0 bottom-0 z-[1001] rounded-t-2xl bg-[#1f2230] border-t border-white/10 shadow-2xl'
+      >
         {/* grabber */}
         <div className='flex justify-center pt-2'>
           <div className='h-1.5 w-12 rounded-full bg-white/30' />
         </div>
 
         <div className='p-4 max-h-[78svh] overflow-y-auto'>
-          <Header title={spot.name} onClose={onClose} compact />
+          <Header title={spot.name} onClose={onClose} closeButtonRef={closeButtonRef} compact />
           <Content spot={spot} loading={loading} celestialBodies={celestialBodies} />
         </div>
       </div>
@@ -83,12 +109,28 @@ export default function SpotInformation({ spot, onClose }: SpotInformationProps)
   return isMobile ? Mobile : Desktop
 }
 
-function Header({ title, onClose, compact = false }: { title: string; onClose: () => void; compact?: boolean }) {
+function Header({
+  title,
+  onClose,
+  closeButtonRef,
+  compact = false,
+}: {
+  title: string
+  onClose: () => void
+  closeButtonRef: React.RefObject<HTMLButtonElement | null>
+  compact?: boolean
+}) {
   return (
     <div className={`flex justify-between items-start ${compact ? 'mb-2' : 'mb-4'}`}>
       <h3 className='text-xl font-bold text-white'>{title}</h3>
-      <button onClick={onClose} className='text-gray-400 hover:text-white transition-colors' aria-label='Close'>
-        <X size={22} />
+      <button
+        ref={closeButtonRef}
+        type='button'
+        onClick={onClose}
+        className='text-gray-400 hover:text-white transition-colors rounded p-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400'
+        aria-label='Close'
+      >
+        <X size={22} aria-hidden='true' />
       </button>
     </div>
   )
