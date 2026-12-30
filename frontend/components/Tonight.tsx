@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useSharedUserLocation } from "./UserLocationProvider";
 
 type AstroEvent = {
   id: string;
@@ -10,40 +11,56 @@ type AstroEvent = {
   kind: "sun" | "moon" | "planet" | "constellation" | "twilight" | "phase";
 };
 
-function useGeo() {
-  const [pos, setPos] = React.useState<{ lat: number; lon: number }>({ lat: 38.95, lon: -92.33 });
-  React.useEffect(() => {
-    if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(
-      p => setPos({ lat: p.coords.latitude, lon: p.coords.longitude }),
-      () => {},
-      { enableHighAccuracy: true, timeout: 4000 }
-    );
-  }, []);
-  return pos;
-}
+const DEFAULT_LOCATION = { lat: 38.95, lng: -92.33 };
 
 export default function Tonight() {
-  const pos = useGeo();
+  const { location, isResolved } = useSharedUserLocation();
+  const lat = location?.lat ?? DEFAULT_LOCATION.lat;
+  const lon = location?.lng ?? DEFAULT_LOCATION.lng;
   const [events, setEvents] = React.useState<AstroEvent[]>([]);
   const [loading, setLoading] = React.useState(true);
 
   React.useEffect(() => {
+    if (!isResolved) return;
+
+    const controller = new AbortController();
+    let active = true;
+
     (async () => {
       setLoading(true);
       try {
         const url = new URL("/api/astro", window.location.origin);
-        url.searchParams.set("lat", String(pos.lat));
-        url.searchParams.set("lon", String(pos.lon));
+        url.searchParams.set("lat", String(lat));
+        url.searchParams.set("lon", String(lon));
         url.searchParams.set("mode", "tonight");
-        const res = await fetch(url.toString(), { cache: "no-store" });
+        const res = await fetch(url.toString(), { signal: controller.signal });
+        if (!res.ok) {
+          if (active) setEvents([]);
+          return;
+        }
         const json = await res.json();
-        setEvents(json.events ?? []);
+        if (active) {
+          setEvents(json.events ?? []);
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === "AbortError") {
+          return;
+        }
+        if (active) {
+          setEvents([]);
+        }
       } finally {
-        setLoading(false);
+        if (active) {
+          setLoading(false);
+        }
       }
     })();
-  }, [pos.lat, pos.lon]);
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [isResolved, lat, lon]);
 
   const tt = (iso: string) =>
     new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

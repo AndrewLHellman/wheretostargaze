@@ -170,30 +170,89 @@ function zenithConstellations(lat: number, _lon: number, startISO: string, endIS
   return events;
 }
 
+/* ---------- Cache & Coordinate Helpers ---------- */
+const TONIGHT_CACHE_CONTROL = "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600";
+const TONIGHT_CACHE_TTL_MS = 30 * 60 * 1000;
+const TONIGHT_CACHE_MAX_ENTRIES = 500;
+
+type TonightCacheEntry = {
+  events: Event[];
+  expiresAt: number;
+};
+
+const tonightCache = new Map<string, TonightCacheEntry>();
+
+function roundCoord(value: number): number {
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function getCachedTonight(key: string): Event[] | null {
+  const entry = tonightCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tonightCache.delete(key);
+    return null;
+  }
+  return entry.events;
+}
+
+function setCachedTonight(key: string, events: Event[]) {
+  const now = Date.now();
+  if (tonightCache.size >= TONIGHT_CACHE_MAX_ENTRIES) {
+    for (const [k, v] of tonightCache) {
+      if (v.expiresAt <= now) {
+        tonightCache.delete(k);
+      }
+    }
+    if (tonightCache.size >= TONIGHT_CACHE_MAX_ENTRIES) {
+      const oldestKey = tonightCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        tonightCache.delete(oldestKey);
+      }
+    }
+  }
+  tonightCache.set(key, { events, expiresAt: now + TONIGHT_CACHE_TTL_MS });
+}
+
 /* ---------- Route ---------- */
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
-    const lat = Number(searchParams.get("lat") ?? 38.95);
-    const lon = Number(searchParams.get("lon") ?? -92.33);
+    const latParam = searchParams.get("lat");
+    const lonParam = searchParams.get("lon");
+    const parsedLat = latParam !== null && latParam !== "" ? Number(latParam) : 38.95;
+    const parsedLon = lonParam !== null && lonParam !== "" ? Number(lonParam) : -92.33;
+    const lat = roundCoord(Number.isFinite(parsedLat) ? parsedLat : 38.95);
+    const lon = roundCoord(Number.isFinite(parsedLon) ? parsedLon : -92.33);
     const mode = (searchParams.get("mode") ?? "tonight") as "tonight" | "future";
     const days = Math.min(Number(searchParams.get("days") ?? (mode === "future" ? 60 : 2)), 60);
 
     if (mode === "tonight") {
       const now = new Date();
+      const utcDate = now.toISOString().slice(0, 10);
+      const cacheKey = `${lat.toFixed(2)},${lon.toFixed(2)}:${utcDate}`;
+
+      const cachedEvents = getCachedTonight(cacheKey);
+      if (cachedEvents) {
+        return NextResponse.json(
+          { events: cachedEvents },
+          { headers: { "Cache-Control": TONIGHT_CACHE_CONTROL } }
+        );
+      }
 
       // night window (end civil twilight → begin civil twilight)
       const { startISO, endISO, todayJSON } = await civilNightWindow(lat, lon, now);
       const events: Event[] = [];
 
       if (!startISO || !endISO) {
-        return NextResponse.json({ events }); // graceful empty
+        return NextResponse.json({ events }); // graceful empty (uncached)
       }
 
       // Sunset (single item)
       const sundataToday = todayJSON?.properties?.data?.sundata ?? [];
       const sunsetISO = toISO_utc(
-        now.toISOString().slice(0, 10),
+        utcDate,
         sundataToday.find((x: any) => x.phen === "Set")?.time
       );
       if (sunsetISO) events.push({ id: `sunset-${sunsetISO}`, title: "Sunset", start: sunsetISO, kind: "sun" });
@@ -204,7 +263,15 @@ export async function GET(req: NextRequest) {
       // Overhead constellations hourly
       events.push(...zenithConstellations(lat, lon, startISO, endISO));
 
-      return NextResponse.json({ events });
+      if (events.length === 0) {
+        return NextResponse.json({ events }); // do not cache empty fallback responses
+      }
+
+      setCachedTonight(cacheKey, events);
+      return NextResponse.json(
+        { events },
+        { headers: { "Cache-Control": TONIGHT_CACHE_CONTROL } }
+      );
     }
 
     // FUTURE: principal moon phases over next N days (local compute)
