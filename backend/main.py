@@ -16,7 +16,11 @@ from services.light_pollution import (
     close_light_pollution_data,
     get_dataset_info
 )
-from services.places import calculate_stargazing_score, find_best_stargazing_spots
+from services.places import (
+    calculate_stargazing_score,
+    find_best_stargazing_spots,
+    close_places_http_client,
+)
 from services.cloud_cover import get_cloud_cover, get_cloud_quality_score
 from services.cloud_cover_strategy import get_cloud_cover_for_area, estimate_api_calls
 from cache import get_cache_stats, cache_stats, init_redis, close_redis
@@ -137,6 +141,7 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     logger.info("Shutting down and cleaning up resources...")
+    await close_places_http_client()
     await close_redis()
     close_light_pollution_data()
     close_tree_density_data()
