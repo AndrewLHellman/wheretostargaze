@@ -9,6 +9,7 @@ import { SpotResponse, RecommendedSpot } from '@/lib/types'
 import UserMarker from '@/components/UserMarker'
 import { useUserLocation } from '@/lib/useUserLocation'
 import HeatmapLayer from './HeatmapLayer'
+import { computeHeatmapMaxDistance } from '@/lib/heatmap'
 import SpotInformation from '@/components/SpotInformation'
 import { useSharedUserLocation } from '@/components/UserLocationProvider'
 
@@ -42,6 +43,7 @@ export default function MapWithWaypoints({ data }: Props) {
 
   // Prepare heatmap points as [lat, lon, intensity]
   const heatmapPoints = data?.heatmap.map(point => [point.lat, point.lon, point.pollution_score]) || []
+  const heatmapMaxDistance = computeHeatmapMaxDistance(data?.grid_spacing_degrees)
 
   return (
     <div style={{ height: '100%', width: '100%' }}>
@@ -61,7 +63,9 @@ export default function MapWithWaypoints({ data }: Props) {
         {userLocation && <RecenterMap latlng={[userLocation.lat, userLocation.lng]} />}
 
         {/* Heatmap */}
-        {heatmapPoints.length > 0 && <HeatmapLayer points={data?.heatmap || []} />}
+        {heatmapPoints.length > 0 && (
+          <HeatmapLayer points={data?.heatmap || []} maxDistance={heatmapMaxDistance} />
+        )}
 
         {/* User location */}
         {userLocation && <UserMarker position={[userLocation.lat, userLocation.lng]} />}
