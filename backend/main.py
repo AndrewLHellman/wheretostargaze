@@ -164,12 +164,21 @@ async def get_stargazing_spots(request: SpotRequest):
 
         grid_points = generate_grid_points(polygon)
 
+        custom_spots = locations.all() # type: ignore
+        spots_in_polygon = [
+            spot for spot in custom_spots
+            if polygon.contains(Point(spot['lon'], spot['lat']))
+        ]
+        custom_spot_points = [(spot['lat'], spot['lon']) for spot in spots_in_polygon]
+
         pollution_tasks = [
             get_light_pollution_score(lat, lon)
             for lat, lon in grid_points
         ]
         pollution_scores = await asyncio.gather(*pollution_tasks)
-        tree_scores = await get_tree_density_scores_batch(grid_points)
+        all_tree_scores = await get_tree_density_scores_batch(grid_points + custom_spot_points)
+        tree_scores = all_tree_scores[:len(grid_points)]
+        custom_tree_scores = all_tree_scores[len(grid_points):]
 
         cloud_covers = await get_cloud_cover_for_area(
             grid_points,
@@ -228,12 +237,6 @@ async def get_stargazing_spots(request: SpotRequest):
             for spot in best_spots
         ]
 
-        custom_spots = locations.all() # type: ignore
-        spots_in_polygon = [
-            spot for spot in custom_spots
-            if polygon.contains(Point(spot['lon'], spot['lat']))
-        ]
-        custom_tree_scores = await get_tree_density_scores_batch([(spot['lat'], spot['lon']) for spot in spots_in_polygon])
         i = 0
         for spot in spots_in_polygon:
             lat, lon = spot['lat'], spot['lon']
