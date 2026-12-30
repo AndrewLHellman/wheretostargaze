@@ -1,6 +1,8 @@
+import json
 import logging
 from typing import Optional, List, Tuple
-from cache import cache_response
+import cache
+from cache import cache_response, cache_stats, generate_cache_key
 from config import settings
 import rasterio
 from rasterio.transform import rowcol
@@ -8,6 +10,10 @@ from rasterio.warp import transform
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+TREE_DENSITY_CACHE_PREFIX = "tree_density"
+TREE_DENSITY_CACHE_TTL_SECONDS = 31536000
+_SAMPLE_CHUNK_SIZE = 4096
 
 _tree_density_dataset = None
 _tree_dataset_stats = None
@@ -125,62 +131,111 @@ async def get_tree_density_score(lat: float, lon: float) -> float:
 
 # Batch processing for performance
 async def get_tree_density_scores_batch(points: List[Tuple[float, float]]) -> List[float]:
-    """Get tree density for multiple points efficiently"""
+    """Get tree density for multiple points efficiently using point sampling and batched Redis caching."""
     global _tree_density_dataset
 
     if _tree_density_dataset is None or len(points) == 0:
         return [0.0] * len(points)  # No dataset = assume open sky
 
     try:
-        # Transform all lat/lon points to dataset CRS at once
-        lats = [p[0] for p in points]
-        lons = [p[1] for p in points]
-        xs, ys = transform('EPSG:4326', _tree_density_dataset.crs, lons, lats)
+        scores = [0.0] * len(points)
+        miss_indices: Optional[List[int]] = None
+        redis_client = cache.redis_client
+        cache_keys = None
 
-        # Find bounding box in projected coordinates
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
-
-        min_row, min_col = rowcol(_tree_density_dataset.transform, min_x, min_y)
-        max_row, max_col = rowcol(_tree_density_dataset.transform, max_x, max_y)
-
-        if min_row > max_row:
-            min_row, max_row = max_row, min_row
-        if min_col > max_col:
-            min_col, max_col = max_col, min_col
-
-        min_row = max(0, min_row - 1)
-        min_col = max(0, min_col - 1)
-        max_row = min(_tree_density_dataset.height - 1, max_row + 1)
-        max_col = min(_tree_density_dataset.width - 1, max_col + 1)
-
-        window = ((min_row, max_row + 1), (min_col, max_col + 1))
-        raster_data = _tree_density_dataset.read(1, window=window)
-
-        scores = []
-        for x, y in zip(xs, ys):
+        if redis_client is not None:
+            cache_keys = [
+                generate_cache_key(
+                    f"{TREE_DENSITY_CACHE_PREFIX}:get_tree_density_score",
+                    lat,
+                    lon,
+                )
+                for lat, lon in points
+            ]
             try:
-                row, col = rowcol(_tree_density_dataset.transform, x, y)
-                rel_row = row - min_row
-                rel_col = col - min_col
-
-                if not (0 <= rel_row < raster_data.shape[0] and
-                        0 <= rel_col < raster_data.shape[1]):
-                    scores.append(0.0)  # Out of bounds = open
-                    continue
-
-                alstk_value = raster_data[rel_row, rel_col]
-
-                if alstk_value == _tree_density_dataset.nodata or np.isnan(alstk_value):
-                    scores.append(0.0)  # NoData = no forest = open sky
-                    continue
-
-                normalized = min(alstk_value / 150.0, 1.0)
-                scores.append(float(normalized))
-
+                cached_values = redis_client.mget(cache_keys)
+                miss_indices = []
+                for idx, cached_val in enumerate(cached_values):
+                    if cached_val is not None:
+                        try:
+                            scores[idx] = float(json.loads(cached_val))
+                            cache_stats.record_hit("get_tree_density_scores_batch")
+                            continue
+                        except (ValueError, TypeError) as e:
+                            logger.error(f"Cache decode error for key {cache_keys[idx]}: {e}")
+                            cache_stats.record_error()
+                    cache_stats.record_miss("get_tree_density_scores_batch")
+                    miss_indices.append(idx)
             except Exception as e:
-                logger.error(f"Error processing point: {e}")
-                scores.append(0.0)  # Error = assume open
+                logger.error(f"Cache error in batch tree density lookup: {e}")
+                cache_stats.record_error()
+                miss_indices = None
+
+        if miss_indices is not None and not miss_indices:
+            return scores
+
+        # Sample only the requested coordinates in O(N) memory (chunked to keep peak RAM low)
+        dtypes = getattr(_tree_density_dataset, 'dtypes', None)
+        sample_dtype = np.dtype(dtypes[0]) if dtypes else np.float32
+        nodata = _tree_density_dataset.nodata
+        check_nodata = False
+        if nodata is not None:
+            try:
+                check_nodata = not np.isnan(nodata)
+            except TypeError:
+                check_nodata = True
+
+        total_misses = len(points) if miss_indices is None else len(miss_indices)
+        for chunk_start in range(0, total_misses, _SAMPLE_CHUNK_SIZE):
+            chunk_end = min(chunk_start + _SAMPLE_CHUNK_SIZE, total_misses)
+            chunk_len = chunk_end - chunk_start
+
+            if miss_indices is None:
+                chunk_indices = range(chunk_start, chunk_end)
+            else:
+                chunk_indices = miss_indices[chunk_start:chunk_end]
+
+            lats = [points[idx][0] for idx in chunk_indices]
+            lons = [points[idx][1] for idx in chunk_indices]
+            xs, ys = transform('EPSG:4326', _tree_density_dataset.crs, lons, lats)
+
+            values = np.empty(chunk_len, dtype=sample_dtype)
+            mask = np.zeros(chunk_len, dtype=bool)
+
+            for pos, sample_val in enumerate(
+                _tree_density_dataset.sample(zip(xs, ys), indexes=1, masked=True)
+            ):
+                if np.ma.isMaskedArray(sample_val):
+                    mask[pos] = bool(np.ma.getmaskarray(sample_val).reshape(-1)[0])
+                    values[pos] = sample_val.data.reshape(-1)[0]
+                else:
+                    values[pos] = np.asarray(sample_val).reshape(-1)[0]
+
+            invalid = mask | np.isnan(values)
+            if check_nodata:
+                invalid |= (values == nodata)
+
+            with np.errstate(invalid='ignore', divide='ignore'):
+                normalized = np.minimum(values / 150.0, 1.0)
+            normalized = np.where(invalid, 0.0, normalized)
+
+            for idx, val in zip(chunk_indices, normalized):
+                scores[idx] = float(val)
+
+        if redis_client is not None and cache_keys is not None:
+            write_indices = range(len(points)) if miss_indices is None else miss_indices
+            try:
+                pipe = redis_client.pipeline()
+                for idx in write_indices:
+                    pipe.setex(
+                        cache_keys[idx],
+                        TREE_DENSITY_CACHE_TTL_SECONDS,
+                        json.dumps(scores[idx]),
+                    )
+                pipe.execute()
+            except Exception as e:
+                logger.error(f"Cache write error in batch tree density lookup: {e}")
+                cache_stats.record_error()
 
         return scores
 
