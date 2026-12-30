@@ -10,6 +10,8 @@ import logging
 logger = logging.getLogger(__name__)
 
 GLOBAL_GRID_SPACING_DEGREES = 0.02
+MIN_COS_LAT = 0.01
+MAX_GRID_POINTS = 5000
 
 ORS_ISOCHRONE_URL = "https://api.heigit.org/openrouteservice/v2/isochrones/driving-car"
 
@@ -56,13 +58,17 @@ async def get_isochrone_polygon(lat: float, lon: float, drive_time_minutes: int)
 
 def get_radius_polygon(lat: float, lon: float, radius_miles: float) -> Polygon:
     radius_degrees = radius_miles / 69.0
+    cos_lat = max(math.cos(math.radians(lat)), MIN_COS_LAT)
 
     points = []
     for i in range(32):
         angle = (2*math.pi*i) / 32
         dlat = radius_degrees * math.cos(angle)
-        dlon = radius_degrees * math.sin(angle) / math.cos(math.radians(lat))
-        points.append((lon+dlon, lat+dlat))
+        dlon = radius_degrees * math.sin(angle) / cos_lat
+        dlon = max(-180.0, min(180.0, dlon))
+        point_lat = max(-90.0, min(90.0, lat + dlat))
+        point_lon = max(-180.0, min(180.0, lon + dlon))
+        points.append((point_lon, point_lat))
 
     return Polygon(points)
 
@@ -90,34 +96,72 @@ def snap_to_global_grid(lat: float, lon: float, grid_spacing: float = GLOBAL_GRI
 
     return (snapped_lat, snapped_lon)
 
-def generate_grid_points(polygon: Polygon, grid_spacing_degrees: float = GLOBAL_GRID_SPACING_DEGREES) -> List[Tuple[float, float]]:
+def generate_grid_points(
+    polygon: Polygon,
+    grid_spacing_degrees: float = GLOBAL_GRID_SPACING_DEGREES,
+    max_points: int = MAX_GRID_POINTS,
+) -> List[Tuple[float, float]]:
+    if not math.isfinite(grid_spacing_degrees) or grid_spacing_degrees <= 0:
+        raise ValueError("grid_spacing_degrees must be a positive finite number")
+    if max_points < 1:
+        raise ValueError("max_points must be at least 1")
+    if polygon.is_empty:
+        return []
+
     minlon, minlat, maxlon, maxlat = polygon.bounds
+    minlat = max(-90.0, min(90.0, minlat))
+    maxlat = max(-90.0, min(90.0, maxlat))
+    minlon = max(-180.0, min(180.0, minlon))
+    maxlon = max(-180.0, min(180.0, maxlon))
 
-    start_lat = math.floor(minlat / grid_spacing_degrees) * grid_spacing_degrees
-    start_lon = math.floor(minlon / grid_spacing_degrees) * grid_spacing_degrees
-    end_lat = math.ceil(maxlat / grid_spacing_degrees) * grid_spacing_degrees
-    end_lon = math.ceil(maxlon / grid_spacing_degrees) * grid_spacing_degrees
+    effective_spacing = grid_spacing_degrees
+    while True:
+        lat_start_idx = math.floor(minlat / effective_spacing)
+        lat_end_idx = math.ceil(maxlat / effective_spacing)
+        lon_start_idx = math.floor(minlon / effective_spacing)
+        lon_end_idx = math.ceil(maxlon / effective_spacing)
 
-    points = []
+        num_lat_steps = lat_end_idx - lat_start_idx + 1
+        num_lon_steps = lon_end_idx - lon_start_idx + 1
+        estimated_candidates = num_lat_steps * num_lon_steps
 
-    lat = start_lat
-    while lat <= end_lat:
-        lon = start_lon
-        while lon <= end_lon:
-            snapped_lat, snapped_lon = snap_to_global_grid(lat, lon, grid_spacing_degrees)
+        if estimated_candidates <= max_points:
+            break
+
+        if num_lat_steps > 2 and num_lon_steps > 2:
+            scale = math.sqrt(estimated_candidates / max_points) * 1.02
+        else:
+            scale = (estimated_candidates / max_points) * 1.02
+        effective_spacing *= max(scale, 1.02)
+
+    points_set = set()
+
+    for lat_idx in range(lat_start_idx, lat_end_idx + 1):
+        lat = lat_idx * effective_spacing
+        for lon_idx in range(lon_start_idx, lon_end_idx + 1):
+            lon = lon_idx * effective_spacing
+            snapped_lat, snapped_lon = snap_to_global_grid(lat, lon, effective_spacing)
+            if not (-90.0 <= snapped_lat <= 90.0 and -180.0 <= snapped_lon <= 180.0):
+                continue
 
             point = Point(snapped_lon, snapped_lat)
-            if polygon.contains(point) or polygon.boundary.distance(point) < grid_spacing_degrees * 0.1:
-                points.append((snapped_lat, snapped_lon))
-            lon += grid_spacing_degrees
-        lat += grid_spacing_degrees
+            if polygon.contains(point) or polygon.boundary.distance(point) < effective_spacing * 0.1:
+                points_set.add((snapped_lat, snapped_lon))
+                if len(points_set) >= max_points:
+                    break
+        if len(points_set) >= max_points:
+            break
 
-    points = list(set(points))
+    points = list(points_set)
 
     if len(points) == 0:
         center = polygon.centroid
-        center_snapped = snap_to_global_grid(center.y, center.x, grid_spacing_degrees)
-        points.append(center_snapped)
+        center_lat = max(-90.0, min(90.0, center.y))
+        center_lon = max(-180.0, min(180.0, center.x))
+        snapped_lat, snapped_lon = snap_to_global_grid(center_lat, center_lon, effective_spacing)
+        snapped_lat = max(-90.0, min(90.0, snapped_lat))
+        snapped_lon = max(-180.0, min(180.0, snapped_lon))
+        points.append((snapped_lat, snapped_lon))
 
     return points
 
@@ -138,8 +182,9 @@ def miles_to_degrees(miles: float, latitude: float = 38.0) -> float:
     # 1 degree latitude ≈ 69 miles everywhere
     lat_degrees = miles / 69.0
 
-    # 1 degree longitude varies by latitude
-    lon_degrees = miles / (69.0 * math.cos(math.radians(latitude)))
+    # 1 degree longitude varies by latitude; clamp cosine near poles to avoid division by zero
+    cos_lat = max(math.cos(math.radians(latitude)), MIN_COS_LAT)
+    lon_degrees = miles / (69.0 * cos_lat)
 
     return (lat_degrees + lon_degrees) / 2
 
