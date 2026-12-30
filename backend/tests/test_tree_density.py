@@ -1,4 +1,7 @@
+import asyncio
 import json
+import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
@@ -358,3 +361,233 @@ def test_post_api_spots_calls_tree_density_batch_once():
     assert custom_recommended[0]["name"] == "Inside Spot"
     expected_custom_score = round(0.1 + 0.001 * heatmap_len, 6)
     assert custom_recommended[0]["tree_density_score"] == expected_custom_score
+
+
+@pytest.mark.asyncio
+async def test_tree_density_concurrent_gather_and_lock_mutual_exclusion(
+    synthetic_tree_density_dataset, monkeypatch
+):
+    """Verify concurrent single and batch tree density calls run off the event loop and serialize dataset access."""
+    monkeypatch.setattr(cache, "redis_client", None)
+    real_ds = synthetic_tree_density_dataset
+    loop_thread_id = threading.get_ident()
+
+    class ThreadSafeCheckProxy:
+        def __init__(self, ds):
+            self._ds = ds
+            self._in_use = False
+            self._check_lock = threading.Lock()
+            self.overlap_detected = False
+            self.thread_ids = set()
+
+        @property
+        def crs(self):
+            return self._ds.crs
+
+        @property
+        def transform(self):
+            return self._ds.transform
+
+        @property
+        def height(self):
+            return self._ds.height
+
+        @property
+        def width(self):
+            return self._ds.width
+
+        @property
+        def dtypes(self):
+            return self._ds.dtypes
+
+        @property
+        def nodata(self):
+            return self._ds.nodata
+
+        def _enter(self):
+            with self._check_lock:
+                if self._in_use:
+                    self.overlap_detected = True
+                self._in_use = True
+                self.thread_ids.add(threading.get_ident())
+
+        def _exit(self):
+            with self._check_lock:
+                self._in_use = False
+
+        def read(self, *args, **kwargs):
+            self._enter()
+            try:
+                time.sleep(0.002)
+                return self._ds.read(*args, **kwargs)
+            finally:
+                self._exit()
+
+        def sample(self, *args, **kwargs):
+            self._enter()
+            try:
+                time.sleep(0.002)
+                return list(self._ds.sample(*args, **kwargs))
+            finally:
+                self._exit()
+
+    proxy = ThreadSafeCheckProxy(real_ds)
+    monkeypatch.setattr(td, "_tree_density_dataset", proxy)
+
+    p0 = _pixel_center_latlon(real_ds, 0, 1)  # 75.0 -> 0.5
+    p1 = _pixel_center_latlon(real_ds, 1, 0)  # 150.0 -> 1.0
+    p2 = _pixel_center_latlon(real_ds, 2, 2)  # 120.0 -> 0.8
+
+    single_tasks = [td.get_tree_density_score(lat, lon) for lat, lon in [p0, p1, p2] * 4]
+    batch_tasks = [td.get_tree_density_scores_batch([p0, p1, p2]) for _ in range(4)]
+
+    results = await asyncio.gather(*single_tasks, *batch_tasks)
+    single_results = results[: len(single_tasks)]
+    batch_results = results[len(single_tasks) :]
+
+    assert proxy.overlap_detected is False
+    assert loop_thread_id not in proxy.thread_ids
+    assert len(proxy.thread_ids) >= 1
+    assert single_results[:3] == pytest.approx([0.5, 1.0, 0.8])
+    for batch in batch_results:
+        assert batch == pytest.approx([0.5, 1.0, 0.8])
+
+
+@pytest.mark.asyncio
+async def test_tree_density_close_waits_for_active_batch_read(
+    synthetic_tree_density_dataset, monkeypatch
+):
+    """Verify close_tree_density_data waits for an in-flight batch sample and subsequent calls return 0.0."""
+    monkeypatch.setattr(cache, "redis_client", None)
+    real_ds = synthetic_tree_density_dataset
+    read_started = threading.Event()
+    allow_read_finish = threading.Event()
+    events = []
+
+    class BlockingSampleProxy:
+        def __init__(self, ds):
+            self._ds = ds
+            self.closed = False
+
+        @property
+        def crs(self):
+            return self._ds.crs
+
+        @property
+        def dtypes(self):
+            return self._ds.dtypes
+
+        @property
+        def nodata(self):
+            return self._ds.nodata
+
+        def sample(self, *args, **kwargs):
+            read_started.set()
+            allow_read_finish.wait(timeout=2.0)
+            assert not self.closed, "Dataset was closed while batch sample was in progress"
+            vals = list(self._ds.sample(*args, **kwargs))
+            events.append("sample_finished")
+            return vals
+
+        def close(self):
+            self.closed = True
+            events.append("closed")
+
+    proxy = BlockingSampleProxy(real_ds)
+    monkeypatch.setattr(td, "_tree_density_dataset", proxy)
+
+    p0 = _pixel_center_latlon(real_ds, 0, 1)  # 0.5
+    p1 = _pixel_center_latlon(real_ds, 2, 2)  # 0.8
+    batch_task = asyncio.create_task(td.get_tree_density_scores_batch([p0, p1]))
+
+    await asyncio.to_thread(read_started.wait, 2.0)
+    assert read_started.is_set()
+
+    close_task = asyncio.create_task(asyncio.to_thread(td.close_tree_density_data))
+    await asyncio.sleep(0.02)
+    assert proxy.closed is False  # Blocked on _tree_density_lock
+
+    allow_read_finish.set()
+    scores = await batch_task
+    await close_task
+
+    assert events == ["sample_finished", "closed"]
+    assert scores == pytest.approx([0.5, 0.8])
+    assert td._tree_density_dataset is None
+
+    assert await td.get_tree_density_scores_batch([p0, p1]) == [0.0, 0.0]
+    assert await td.get_tree_density_score(*p0) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_tree_density_does_not_block_event_loop(
+    synthetic_tree_density_dataset, monkeypatch
+):
+    """Verify slow single and batch tree density reads do not stall a 10 ms asyncio heartbeat probe."""
+    monkeypatch.setattr(cache, "redis_client", None)
+    real_ds = synthetic_tree_density_dataset
+
+    class SlowDatasetProxy:
+        def __init__(self, ds):
+            self._ds = ds
+
+        @property
+        def crs(self):
+            return self._ds.crs
+
+        @property
+        def transform(self):
+            return self._ds.transform
+
+        @property
+        def height(self):
+            return self._ds.height
+
+        @property
+        def width(self):
+            return self._ds.width
+
+        @property
+        def dtypes(self):
+            return self._ds.dtypes
+
+        @property
+        def nodata(self):
+            return self._ds.nodata
+
+        def read(self, *args, **kwargs):
+            time.sleep(0.12)
+            return self._ds.read(*args, **kwargs)
+
+        def sample(self, *args, **kwargs):
+            time.sleep(0.12)
+            return self._ds.sample(*args, **kwargs)
+
+    monkeypatch.setattr(td, "_tree_density_dataset", SlowDatasetProxy(real_ds))
+
+    p0 = _pixel_center_latlon(real_ds, 0, 1)  # 0.5
+    p1 = _pixel_center_latlon(real_ds, 2, 2)  # 0.8
+
+    for coro, expected in [
+        (td.get_tree_density_score(*p0), 0.5),
+        (td.get_tree_density_scores_batch([p0, p1]), [0.5, 0.8]),
+    ]:
+        stalls_ms = []
+        stop = asyncio.Event()
+
+        async def heartbeat():
+            while not stop.is_set():
+                t0 = time.perf_counter()
+                await asyncio.sleep(0.01)
+                stalls_ms.append(max(0.0, (time.perf_counter() - t0 - 0.01) * 1000.0))
+
+        probe = asyncio.create_task(heartbeat())
+        await asyncio.sleep(0)
+        result = await coro
+        stop.set()
+        await probe
+
+        assert result == pytest.approx(expected)
+        assert len(stalls_ms) >= 5
+        assert max(stalls_ms) < 50.0
+
