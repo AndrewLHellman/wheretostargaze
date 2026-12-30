@@ -14,22 +14,19 @@ const mapMock = {
 const gridLayerInstances: Array<{ addTo: ReturnType<typeof vi.fn>; on: ReturnType<typeof vi.fn>; off: ReturnType<typeof vi.fn> }> = []
 
 vi.mock('leaflet', () => {
-  const extend = vi.fn(() => {
-    return function MockHeatGrid(this: {
-      addTo: ReturnType<typeof vi.fn>
-      on: ReturnType<typeof vi.fn>
-      off: ReturnType<typeof vi.fn>
-    }) {
-      this.addTo = vi.fn()
-      this.on = vi.fn()
-      this.off = vi.fn()
+  class MockGridLayer {
+    addTo = vi.fn()
+    on = vi.fn()
+    off = vi.fn()
+
+    constructor() {
       gridLayerInstances.push(this)
     }
-  })
+  }
 
   return {
     default: {
-      GridLayer: { extend },
+      GridLayer: MockGridLayer,
       divIcon: vi.fn(() => ({})),
     },
   }

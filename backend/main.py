@@ -8,7 +8,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from shapely.geometry import Point
 from models.schemas import CustomSpot, HeatmapPoint, SpotRequest, SpotResponse, RecommendedSpot
-from services.isochrone import get_search_area, generate_grid_points, polygon_to_geojson
+from services.isochrone import (
+    compute_adaptive_grid_spacing,
+    get_search_area,
+    generate_grid_points,
+    polygon_to_geojson,
+)
 from services.light_pollution import (
     get_light_pollution_score,
     get_quality_description,
@@ -169,7 +174,8 @@ async def get_stargazing_spots(request: SpotRequest):
             request.radius_miles
         )
 
-        grid_points = generate_grid_points(polygon)
+        grid_spacing_degrees = compute_adaptive_grid_spacing(polygon)
+        grid_points = generate_grid_points(polygon, grid_spacing_degrees=grid_spacing_degrees)
 
         custom_spots = locations.all() # type: ignore
         spots_in_polygon = [
@@ -275,7 +281,8 @@ async def get_stargazing_spots(request: SpotRequest):
         return SpotResponse(
             heatmap=heatmap,
             recommended_spots=recommended_spots,
-            search_area=polygon_to_geojson(polygon)
+            search_area=polygon_to_geojson(polygon),
+            grid_spacing_degrees=grid_spacing_degrees,
         )
     except Exception as e:
         print(f"Error: {str(e)}")

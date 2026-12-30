@@ -35,6 +35,7 @@ class SpotResponse(BaseModel):
     heatmap: List[HeatmapPoint]
     recommended_spots: List[RecommendedSpot]
     search_area: Optional[dict] = None
+    grid_spacing_degrees: Optional[float] = None
 
 class CustomSpot(BaseModel):
     lat: float

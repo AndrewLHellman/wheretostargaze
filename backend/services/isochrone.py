@@ -1,6 +1,8 @@
 import httpx
 from typing import List, Tuple, Optional
-from shapely.geometry import Point, Polygon
+import numpy as np
+import shapely
+from shapely.geometry import Point, Polygon, box
 from shapely.ops import transform
 import math
 from config import settings
@@ -11,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 GLOBAL_GRID_SPACING_DEGREES = 0.02
 MIN_COS_LAT = 0.01
-MAX_GRID_POINTS = 5000
+MAX_GRID_POINTS = 2000
 
 ORS_ISOCHRONE_URL = "https://api.heigit.org/openrouteservice/v2/isochrones/driving-car"
 
@@ -96,17 +98,72 @@ def snap_to_global_grid(lat: float, lon: float, grid_spacing: float = GLOBAL_GRI
 
     return (snapped_lat, snapped_lon)
 
-def generate_grid_points(
+def compute_adaptive_grid_spacing(
     polygon: Polygon,
-    grid_spacing_degrees: float = GLOBAL_GRID_SPACING_DEGREES,
     max_points: int = MAX_GRID_POINTS,
-) -> List[Tuple[float, float]]:
-    if not math.isfinite(grid_spacing_degrees) or grid_spacing_degrees <= 0:
-        raise ValueError("grid_spacing_degrees must be a positive finite number")
+    min_spacing: float = GLOBAL_GRID_SPACING_DEGREES,
+) -> float:
+    """
+    Compute a discrete, cache-friendly grid spacing (in degrees) from polygon area
+    so that generated grid points stay at or below max_points while never dropping
+    below min_spacing (default 0.02 degrees).
+    """
+    if not math.isfinite(min_spacing) or min_spacing <= 0:
+        raise ValueError("min_spacing must be a positive finite number")
     if max_points < 1:
         raise ValueError("max_points must be at least 1")
     if polygon.is_empty:
+        return min_spacing
+
+    minlon, minlat, maxlon, maxlat = polygon.bounds
+    if minlon < -180.0 or maxlon > 180.0 or minlat < -90.0 or maxlat > 90.0:
+        try:
+            area = polygon.intersection(box(-180.0, -90.0, 180.0, 90.0)).area
+        except Exception:
+            area = polygon.area
+    else:
+        area = polygon.area
+
+    if not math.isfinite(area) or area <= 0:
+        return min_spacing
+
+    raw_spacing = math.sqrt(area / max_points)
+    if raw_spacing <= min_spacing:
+        return min_spacing
+
+    snapped = get_grid_spacing_for_miles(degrees_to_miles(raw_spacing))
+    snapped = max(snapped, min_spacing)
+
+    # get_grid_spacing_for_miles can round down (e.g. 0.025 -> 0.02 or 0.104 -> 0.10),
+    # which would allow the point count to exceed max_points. Bump to the next
+    # discrete cache-friendly increment whenever snapped < raw_spacing.
+    if snapped < raw_spacing:
+        if raw_spacing < 0.05:
+            snapped = 0.05
+        elif raw_spacing < 0.1:
+            snapped = 0.1
+        else:
+            snapped = round(math.ceil(raw_spacing * 100.0 - 1e-12) / 100.0, 2)
+
+    return snapped
+
+def generate_grid_points(
+    polygon: Polygon,
+    grid_spacing_degrees: Optional[float] = None,
+    max_points: int = MAX_GRID_POINTS,
+) -> List[Tuple[float, float]]:
+    if max_points < 1:
+        raise ValueError("max_points must be at least 1")
+    if grid_spacing_degrees is not None:
+        if not math.isfinite(grid_spacing_degrees) or grid_spacing_degrees <= 0:
+            raise ValueError("grid_spacing_degrees must be a positive finite number")
+    if polygon.is_empty:
         return []
+
+    if grid_spacing_degrees is None:
+        effective_spacing = compute_adaptive_grid_spacing(polygon, max_points=max_points)
+    else:
+        effective_spacing = grid_spacing_degrees
 
     minlon, minlat, maxlon, maxlat = polygon.bounds
     minlat = max(-90.0, min(90.0, minlat))
@@ -114,7 +171,7 @@ def generate_grid_points(
     minlon = max(-180.0, min(180.0, minlon))
     maxlon = max(-180.0, min(180.0, maxlon))
 
-    effective_spacing = grid_spacing_degrees
+    max_candidates = max(max_points * 4, 5000)
     while True:
         lat_start_idx = math.floor(minlat / effective_spacing)
         lat_end_idx = math.ceil(maxlat / effective_spacing)
@@ -125,34 +182,37 @@ def generate_grid_points(
         num_lon_steps = lon_end_idx - lon_start_idx + 1
         estimated_candidates = num_lat_steps * num_lon_steps
 
-        if estimated_candidates <= max_points:
+        if estimated_candidates <= max_candidates:
             break
 
         if num_lat_steps > 2 and num_lon_steps > 2:
-            scale = math.sqrt(estimated_candidates / max_points) * 1.02
+            scale = math.sqrt(estimated_candidates / max_candidates) * 1.02
         else:
-            scale = (estimated_candidates / max_points) * 1.02
+            scale = (estimated_candidates / max_candidates) * 1.02
         effective_spacing *= max(scale, 1.02)
 
-    points_set = set()
+    lats = np.round(np.arange(lat_start_idx, lat_end_idx + 1) * effective_spacing, 6)
+    lons = np.round(np.arange(lon_start_idx, lon_end_idx + 1) * effective_spacing, 6)
+    lats = lats[(lats >= -90.0) & (lats <= 90.0)]
+    lons = lons[(lons >= -180.0) & (lons <= 180.0)]
 
-    for lat_idx in range(lat_start_idx, lat_end_idx + 1):
-        lat = lat_idx * effective_spacing
-        for lon_idx in range(lon_start_idx, lon_end_idx + 1):
-            lon = lon_idx * effective_spacing
-            snapped_lat, snapped_lon = snap_to_global_grid(lat, lon, effective_spacing)
-            if not (-90.0 <= snapped_lat <= 90.0 and -180.0 <= snapped_lon <= 180.0):
-                continue
+    points: List[Tuple[float, float]] = []
+    if lats.size > 0 and lons.size > 0:
+        lon_grid, lat_grid = np.meshgrid(lons, lats)
+        lon_flat = lon_grid.ravel()
+        lat_flat = lat_grid.ravel()
 
-            point = Point(snapped_lon, snapped_lat)
-            if polygon.contains(point) or polygon.boundary.distance(point) < effective_spacing * 0.1:
-                points_set.add((snapped_lat, snapped_lon))
-                if len(points_set) >= max_points:
-                    break
-        if len(points_set) >= max_points:
-            break
+        mask = shapely.contains_xy(polygon, lon_flat, lat_flat)
+        outside = ~mask
+        if np.any(outside):
+            outside_points = shapely.points(lon_flat[outside], lat_flat[outside])
+            mask[outside] = shapely.distance(polygon.boundary, outside_points) < effective_spacing * 0.1
 
-    points = list(points_set)
+        matched_lats = lat_flat[mask].tolist()
+        matched_lons = lon_flat[mask].tolist()
+        points = list(dict.fromkeys(zip(matched_lats, matched_lons)))
+        if len(points) > max_points:
+            points = points[:max_points]
 
     if len(points) == 0:
         center = polygon.centroid

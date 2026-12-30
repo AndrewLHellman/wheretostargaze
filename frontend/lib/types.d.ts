@@ -36,7 +36,8 @@ export interface SearchArea {
 }
 
 export interface SpotResponse {
-  heatmap: LightPollutionPoint[]
+  heatmap: HeatmapPoint[]
   recommended_spots: RecommendedSpot[]
   search_area?: SearchArea
+  grid_spacing_degrees?: number
 }

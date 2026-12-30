@@ -8,6 +8,7 @@ import { Telescope } from 'lucide-react'
 import { SpotResponse, RecommendedSpot } from '@/lib/types'
 import UserMarker from '@/components/UserMarker'
 import HeatmapLayer from './HeatmapLayer'
+import { computeHeatmapMaxDistance } from '@/lib/heatmap'
 import SpotInformation from '@/components/SpotInformation'
 import { useSharedUserLocation } from '@/components/UserLocationProvider'
 
@@ -39,6 +40,7 @@ export default function MapWithWaypoints({ data }: Props) {
   const { location: userLocation, onLocationChange } = useSharedUserLocation()
   const [selectedSpot, setSelectedSpot] = useState<RecommendedSpot | null>(null)
 
+  const heatmapMaxDistance = computeHeatmapMaxDistance(data?.grid_spacing_degrees)
   return (
     <div style={{ height: '100%', width: '100%' }}>
       <MapContainer
@@ -57,7 +59,9 @@ export default function MapWithWaypoints({ data }: Props) {
         {userLocation && <RecenterMap latlng={[userLocation.lat, userLocation.lng]} />}
 
         {/* Heatmap */}
-        {data?.heatmap && data.heatmap.length > 0 && <HeatmapLayer points={data.heatmap} />}
+        {data?.heatmap && data.heatmap.length > 0 && (
+          <HeatmapLayer points={data.heatmap} maxDistance={heatmapMaxDistance} />
+        )}
 
         {/* User location */}
         {userLocation && <UserMarker position={[userLocation.lat, userLocation.lng]} />}
