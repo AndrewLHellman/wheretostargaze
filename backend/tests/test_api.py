@@ -1,5 +1,7 @@
+from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import status
+from config import settings
 
 def test_root_endpoint(client):
     """Test the root endpoint"""
@@ -13,12 +15,92 @@ def test_health_endpoint(client):
     assert response.status_code == status.HTTP_200_OK
     assert response.json() == {"status": "healthy"}
 
-def test_cache_stats_endpoint(client):
-    """Test cache stats endpoint"""
-    response = client.get("/cache/stats")
-    assert response.status_code == status.HTTP_200_OK
-    data = response.json()
-    assert "status" in data
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/cache/stats",
+        "/debug/dataset",
+        "/debug/tree-density",
+        "/debug/test-location",
+    ],
+)
+def test_debug_and_cache_stats_endpoints_disabled_by_default(client, path):
+    """Debug and cache stats endpoints must return 404 by default without tracebacks"""
+    assert settings.enable_debug_endpoints is False
+    response = client.get(path)
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert "Traceback (most recent call last):" not in response.text
+
+
+def test_debug_and_cache_stats_endpoints_when_enabled(client, monkeypatch):
+    """Debug and cache stats endpoints work when explicitly enabled and never return tracebacks"""
+    monkeypatch.setattr(settings, "enable_debug_endpoints", True)
+
+    cache_resp = client.get("/cache/stats")
+    assert cache_resp.status_code == status.HTTP_200_OK
+    cache_data = cache_resp.json()
+    assert "cache_performance" in cache_data
+    assert "redis" in cache_data
+
+    dataset_resp = client.get("/debug/dataset")
+    assert dataset_resp.status_code == status.HTTP_200_OK
+    assert "status" in dataset_resp.json()
+
+    tree_resp = client.get("/debug/tree-density")
+    assert tree_resp.status_code == status.HTTP_200_OK
+    assert "tree_density_score" in tree_resp.json()
+    assert "Traceback (most recent call last):" not in tree_resp.text
+
+    loc_resp = client.get("/debug/test-location")
+    assert loc_resp.status_code == status.HTTP_200_OK
+    loc_data = loc_resp.json()
+    assert "pollution_score" in loc_data
+    assert "description" in loc_data
+    assert "Traceback (most recent call last):" not in loc_resp.text
+
+
+def test_spots_500_does_not_leak_exception_text(client, sample_request):
+    """POST /api/spots must return a generic 500 error without leaking internal exception details"""
+    secret_error = "secret-upstream-token-xyz"
+    with patch("main.get_search_area", new=AsyncMock(side_effect=RuntimeError(secret_error))):
+        response = client.post("/api/spots", json=sample_request)
+
+    assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert response.json() == {"detail": "Internal server error"}
+    assert secret_error not in response.text
+    assert "Traceback (most recent call last):" not in response.text
+
+
+def test_astronomy_500_does_not_leak_exception_text(client):
+    """GET /api/astronomy must return a generic 500 error without leaking internal exception details"""
+    secret_error = "secret-astronomy-credentials-xyz"
+    with patch("main.get_astronomy_details", new=AsyncMock(side_effect=RuntimeError(secret_error))):
+        response = client.get("/api/astronomy", params={"latitude": 38.9634, "longitude": -92.3293})
+
+    assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert response.json() == {"detail": "Internal server error"}
+    assert secret_error not in response.text
+    assert "Traceback (most recent call last):" not in response.text
+
+
+def test_debug_endpoints_500_do_not_leak_tracebacks_or_exception_text(client, monkeypatch):
+    """Even when enabled, debug endpoints must not leak raw exceptions or tracebacks on error"""
+    monkeypatch.setattr(settings, "enable_debug_endpoints", True)
+    secret_error = "secret-raster-path-/srv/private.tif"
+
+    with patch("main.get_light_pollution_score", new=AsyncMock(side_effect=RuntimeError(secret_error))):
+        loc_resp = client.get("/debug/test-location")
+    assert loc_resp.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert loc_resp.json() == {"detail": "Internal server error"}
+    assert secret_error not in loc_resp.text
+    assert "Traceback (most recent call last):" not in loc_resp.text
+
+    with patch("services.tree_density.get_tree_density_score", new=AsyncMock(side_effect=RuntimeError(secret_error))):
+        tree_resp = client.get("/debug/tree-density")
+    assert tree_resp.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert tree_resp.json() == {"detail": "Internal server error"}
+    assert secret_error not in tree_resp.text
+    assert "Traceback (most recent call last):" not in tree_resp.text
 
 def test_get_spots_with_drive_time(client, sample_request):
     """Test getting spots with drive time"""

@@ -3,7 +3,7 @@ import os
 # This prevents memory leaks from GDAL's internal caching on low-memory servers
 os.environ.setdefault('GDAL_CACHEMAX', '64')  # 64 MB max cache
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from shapely.geometry import Point
@@ -34,7 +34,6 @@ from services.cloud_cover_strategy import (
 )
 from cache import get_cache_stats, cache_stats, init_redis, close_redis
 from services.get_astronomy_details import get_astronomy_details
-import traceback
 import logging
 import asyncio
 from datetime import datetime
@@ -345,10 +344,15 @@ async def get_stargazing_spots(request: SpotRequest):
             search_area=polygon_to_geojson(polygon),
             grid_spacing_degrees=grid_spacing_degrees,
         )
-    except Exception as e:
-        print(f"Error: {str(e)}")
-        print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error getting stargazing spots")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+def _require_debug_endpoints():
+    if not settings.enable_debug_endpoints:
+        raise HTTPException(status_code=404, detail="Not Found")
 
 @app.get("/")
 async def root():
@@ -358,7 +362,11 @@ async def root():
 async def health():
     return {"status": "healthy"}
 
-@app.get("/cache/stats")
+@app.get(
+    "/cache/stats",
+    dependencies=[Depends(_require_debug_endpoints)],
+    include_in_schema=settings.enable_debug_endpoints,
+)
 async def get_cache_stats_endpoint():
     return await get_cache_stats()
 
@@ -371,17 +379,26 @@ async def get_astronomy(latitude: float, longitude: float, date: str = None, tim
     try:
         celestial_bodies = await get_astronomy_details(latitude, longitude, date, time)
         return {"celestial_bodies": celestial_bodies}
-    except Exception as e:
-        logger.error(f"Error fetching astronomy details: {e}")
-        print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error fetching astronomy details")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
-@app.get("/debug/dataset")
+@app.get(
+    "/debug/dataset",
+    dependencies=[Depends(_require_debug_endpoints)],
+    include_in_schema=settings.enable_debug_endpoints,
+)
 async def debug_dataset():
     """Get information about the light pollution dataset"""
     return get_dataset_info()
 
-@app.get("/debug/tree-density")
+@app.get(
+    "/debug/tree-density",
+    dependencies=[Depends(_require_debug_endpoints)],
+    include_in_schema=settings.enable_debug_endpoints,
+)
 async def debug_tree_density(lat: float = 38.9634, lon: float = -92.3293):
     """Test tree density lookup for a specific location"""
     try:
@@ -398,35 +415,34 @@ async def debug_tree_density(lat: float = 38.9634, lon: float = -92.3293):
             },
             "dataset_info": _tree_dataset_stats if _tree_dataset_stats else {"status": "not_loaded"}
         }
-    except Exception as e:
-        logger.error(f"Error testing tree density: {e}")
-        return {
-            "error": str(e),
-            "traceback": traceback.format_exc()
-        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error testing tree density")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
-@app.get("/debug/test-location")
+@app.get(
+    "/debug/test-location",
+    dependencies=[Depends(_require_debug_endpoints)],
+    include_in_schema=settings.enable_debug_endpoints,
+)
 async def debug_test_location(lat: float = 38.9634, lon: float = -92.3293):
     """Test light pollution lookup for a specific location"""
     try:
         score = await get_light_pollution_score(lat, lon)
-        from services.light_pollution import pollution_score_to_bortle
-        bortle = pollution_score_to_bortle(score)
         description = get_quality_description(score)
 
         return {
             "location": {"lat": lat, "lon": lon},
             "pollution_score": score,
-            "bortle_scale": bortle,
             "description": description,
             "dataset_info": get_dataset_info()
         }
-    except Exception as e:
-        logger.error(f"Error testing location: {e}")
-        return {
-            "error": str(e),
-            "traceback": traceback.format_exc()
-        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error testing location")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 class CustomSpotBody(BaseModel):
     lat: float
