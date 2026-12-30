@@ -193,8 +193,8 @@ def generate_grid_points(
 
     lats = np.round(np.arange(lat_start_idx, lat_end_idx + 1) * effective_spacing, 6)
     lons = np.round(np.arange(lon_start_idx, lon_end_idx + 1) * effective_spacing, 6)
-    lats = lats[(lats >= -90.0) & (lats <= 90.0)]
-    lons = lons[(lons >= -180.0) & (lons <= 180.0)]
+    lats = np.unique(lats[(lats >= -90.0) & (lats <= 90.0)])
+    lons = np.unique(lons[(lons >= -180.0) & (lons <= 180.0)])
 
     points: List[Tuple[float, float]] = []
     if lats.size > 0 and lons.size > 0:
@@ -202,15 +202,12 @@ def generate_grid_points(
         lon_flat = lon_grid.ravel()
         lat_flat = lat_grid.ravel()
 
-        mask = shapely.contains_xy(polygon, lon_flat, lat_flat)
-        outside = ~mask
-        if np.any(outside):
-            outside_points = shapely.points(lon_flat[outside], lat_flat[outside])
-            mask[outside] = shapely.distance(polygon.boundary, outside_points) < effective_spacing * 0.1
+        buffered = polygon.buffer(effective_spacing * 0.1)
+        mask = shapely.contains_xy(buffered, lon_flat, lat_flat)
 
         matched_lats = lat_flat[mask].tolist()
         matched_lons = lon_flat[mask].tolist()
-        points = list(dict.fromkeys(zip(matched_lats, matched_lons)))
+        points = list(zip(matched_lats, matched_lons))
         if len(points) > max_points:
             points = points[:max_points]
 
