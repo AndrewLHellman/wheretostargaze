@@ -1,4 +1,4 @@
-import { Spinner } from '@radix-ui/themes'
+import Spinner from './Spinner'
 import { FormEvent, useState } from 'react'
 import { useSharedUserLocation } from './UserLocationProvider'
 
@@ -62,7 +62,7 @@ const NewSpotForm: React.FC = () => {
           btnBase +
           ' ' +
           (loading ? 'bg-purple-600/80 text-white cursor-wait' : 'bg-gray-800 text-gray-100 hover:bg-gray-700') +
-          'flex items-center justify-center gap-2'
+          ' flex items-center justify-center gap-2'
         }
       >
         {loading ? (
