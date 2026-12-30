@@ -1,10 +1,56 @@
+import asyncio
 import httpx
-from typing import List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional
 import logging
 from config import settings
 from cache import cache_response
 
 logger = logging.getLogger(__name__)
+
+_places_http_client: Optional[httpx.AsyncClient] = None
+_places_http_client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def get_places_http_client() -> httpx.AsyncClient:
+    """Return a lazily-initialized shared AsyncClient for Google Places requests."""
+    global _places_http_client, _places_http_client_loop
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    needs_new_client = (
+        _places_http_client is None
+        or _places_http_client.is_closed
+        or (
+            _places_http_client_loop is not None
+            and _places_http_client_loop.is_closed()
+        )
+    )
+    if needs_new_client:
+        _places_http_client = httpx.AsyncClient(
+            timeout=10.0,
+            limits=httpx.Limits(
+                max_connections=10,
+                max_keepalive_connections=5,
+            ),
+        )
+        _places_http_client_loop = current_loop
+    return _places_http_client
+
+
+async def close_places_http_client() -> None:
+    """Close and reset the shared Google Places AsyncClient."""
+    global _places_http_client, _places_http_client_loop
+    client = _places_http_client
+    bound_loop = _places_http_client_loop
+    _places_http_client = None
+    _places_http_client_loop = None
+    if client is None or client.is_closed:
+        return
+    if bound_loop is not None and bound_loop.is_closed():
+        return
+    await client.aclose()
 
 EXCLUDED_KEYWORDS = [
     'advertising', 'construction', 'storage', 'concrete', 'church',
@@ -107,32 +153,32 @@ async def _search_nearby_places_impl(lat: float, lon: float, radius_meters: int 
     places = []
 
     try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, json=body, headers=headers, timeout=10.0)
-            response.raise_for_status()
-            data = response.json()
+        client = get_places_http_client()
+        response = await client.post(url, json=body, headers=headers, timeout=10.0)
+        response.raise_for_status()
+        data = response.json()
 
-            if data.get('places'):
-                for place in data.get('places', []):
-                    display_name = place.get('displayName', {}).get('text', '')
+        if data.get('places'):
+            for place in data.get('places', []):
+                display_name = place.get('displayName', {}).get('text', '')
 
-                    types = place.get('types', [])
-                    place_type = 'park' if 'park' in types else ('campground' if 'campground' in types else 'point_of_interest')
+                types = place.get('types', [])
+                place_type = 'park' if 'park' in types else ('campground' if 'campground' in types else 'point_of_interest')
 
-                    if not is_stargazing_friendly(display_name, place_type):
-                        continue
+                if not is_stargazing_friendly(display_name, place_type):
+                    continue
 
-                    location = place.get('location', {})
+                location = place.get('location', {})
 
-                    places.append({
-                        'name': display_name,
-                        'lat': location.get('latitude'),
-                        'lon': location.get('longitude'),
-                        'place_type': place_type,
-                        'rating': None,  # Not requested to save money
-                        'address': place.get('formattedAddress'),
-                        'place_id': place.get('id')
-                    })
+                places.append({
+                    'name': display_name,
+                    'lat': location.get('latitude'),
+                    'lon': location.get('longitude'),
+                    'place_type': place_type,
+                    'rating': None,  # Not requested to save money
+                    'address': place.get('formattedAddress'),
+                    'place_id': place.get('id')
+                })
     except Exception as e:
         logger.error(f"Error searching for places: {e}")
         return []
@@ -172,20 +218,38 @@ async def find_best_stargazing_spots(
         reverse=True
     )
 
+    top_points = sorted_points[:10]
+    unique_cells = list(
+        dict.fromkeys((round(lat, 1), round(lon, 1)) for (lat, lon), *_ in top_points)
+    )
+
+    semaphore = asyncio.Semaphore(5)
+
+    async def fetch_cell_places(cell_lat: float, cell_lon: float) -> List[dict]:
+        async with semaphore:
+            return await search_nearby_places(cell_lat, cell_lon, radius_meters=8000)
+
+    cell_results = await asyncio.gather(
+        *(fetch_cell_places(cell_lat, cell_lon) for cell_lat, cell_lon in unique_cells)
+    )
+    places_by_cell: Dict[Tuple[float, float], List[dict]] = dict(
+        zip(unique_cells, cell_results)
+    )
+
     recommended_spots = []
     seen_places = set()
 
     priority_types = ['campground', 'park', 'point_of_interest']
 
-    for (lat, lon), pollution, cloud, tree_density, combined_score in sorted_points[:10]:
-        places = await search_nearby_places(lat, lon, radius_meters=8000)
+    def place_priority(place):
+        try:
+            return priority_types.index(place['place_type'])
+        except ValueError:
+            return len(priority_types)
 
-        def place_priority(place):
-            try:
-                return priority_types.index(place['place_type'])
-            except ValueError:
-                return len(priority_types)
-
+    for (lat, lon), pollution, cloud, tree_density, combined_score in top_points:
+        cell = (round(lat, 1), round(lon, 1))
+        places = places_by_cell.get(cell, [])
         places_sorted = sorted(places, key=place_priority)
 
         for place in places_sorted:
@@ -197,11 +261,12 @@ async def find_best_stargazing_spots(
             if place_id:
                 seen_places.add(place_id)
 
-            place['pollution_score'] = pollution
-            place['cloud_cover'] = cloud
-            place['tree_density_score'] = tree_density
-            place['stargazing_score'] = combined_score
-            recommended_spots.append(place)
+            spot = dict(place)
+            spot['pollution_score'] = pollution
+            spot['cloud_cover'] = cloud
+            spot['tree_density_score'] = tree_density
+            spot['stargazing_score'] = combined_score
+            recommended_spots.append(spot)
 
             if len(recommended_spots) >= max_spots:
                 return recommended_spots
