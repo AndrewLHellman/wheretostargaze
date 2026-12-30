@@ -4,7 +4,6 @@ import React, { useEffect, useState } from 'react'
 import { MapContainer, TileLayer, Tooltip, useMap, useMapEvents } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import LucideMarker from './LucideMarker'
-import { Telescope } from 'lucide-react'
 import { SpotResponse, RecommendedSpot } from '@/lib/types'
 import UserMarker from '@/components/UserMarker'
 import HeatmapLayer from './HeatmapLayer'
@@ -74,7 +73,7 @@ export default function MapWithWaypoints({ data }: Props) {
             size={28}
             color='#ffffffff'
             align='bottom'
-            LucideIcon={Telescope}
+            icon='telescope'
             onRightClick={() => alert(`Right-clicked: ${spot.name}`)}
             onClick={() => setSelectedSpot(spot)}
           >

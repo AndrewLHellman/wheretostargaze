@@ -4,13 +4,13 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
-    "build": "next build --turbopack",
+    "build": "next build --turbopack && npm run verify:bundle",
+    "verify:bundle": "node scripts/verify-client-bundle.mjs",
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run"
   },
   "dependencies": {
-    "@radix-ui/themes": "^3.2.1",
     "astronomy-engine": "^2.1.19",
     "chroma-js": "^3.1.2",
     "leaflet": "^1.9.4",
