@@ -9,6 +9,7 @@ _tree_data_path = _project_root / "data" / "tree_density" / "TreeMap2022_CONUS_A
 class Settings(BaseSettings):
     google_places_api_key: str = "dummy_key_for_testing"
     openroute_api_key: Optional[str] = None
+    # Use an authenticated Redis URL in .env, e.g. redis://:<REDIS_PASSWORD>@localhost:6379/0
     redis_url: str = "redis://localhost:6379"
     light_pollution_data_path: str = str(_default_data_path)
     openweather_api_key: Optional[str] = None
