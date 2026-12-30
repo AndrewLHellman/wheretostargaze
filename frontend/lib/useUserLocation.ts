@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 export function useUserLocation() {
   const [location, setLocation] = useState<{ lat: number; lng: number } | null>(null)
@@ -36,9 +36,9 @@ export function useUserLocation() {
     }
   }, [])
 
-  const onLocationChange = (loc: { lat: number; lng: number }) => {
+  const onLocationChange = useCallback((loc: { lat: number; lng: number }) => {
     setLocation(loc)
-  }
+  }, [])
 
   return { location, error, onLocationChange }
 }

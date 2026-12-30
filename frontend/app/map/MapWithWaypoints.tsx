@@ -7,7 +7,6 @@ import LucideMarker from './LucideMarker'
 import { Telescope } from 'lucide-react'
 import { SpotResponse, RecommendedSpot } from '@/lib/types'
 import UserMarker from '@/components/UserMarker'
-import { useUserLocation } from '@/lib/useUserLocation'
 import HeatmapLayer from './HeatmapLayer'
 import SpotInformation from '@/components/SpotInformation'
 import { useSharedUserLocation } from '@/components/UserLocationProvider'
@@ -26,22 +25,19 @@ function RecenterMap({ latlng }: { latlng: [number, number] }) {
   return null
 }
 
+function ClickHandler({ onLocationChange }: { onLocationChange: (loc: { lat: number; lng: number }) => void }) {
+  useMapEvents({
+    contextmenu(e) {
+      onLocationChange({ lat: e.latlng.lat, lng: e.latlng.lng })
+    },
+  })
+
+  return null
+}
+
 export default function MapWithWaypoints({ data }: Props) {
   const { location: userLocation, onLocationChange } = useSharedUserLocation()
   const [selectedSpot, setSelectedSpot] = useState<RecommendedSpot | null>(null)
-
-  function ClickHandler() {
-    useMapEvents({
-      contextmenu(e) {
-        onLocationChange({ lat: e.latlng.lat, lng: e.latlng.lng })
-      },
-    })
-
-    return null
-  }
-
-  // Prepare heatmap points as [lat, lon, intensity]
-  const heatmapPoints = data?.heatmap.map(point => [point.lat, point.lon, point.pollution_score]) || []
 
   return (
     <div style={{ height: '100%', width: '100%' }}>
@@ -61,7 +57,7 @@ export default function MapWithWaypoints({ data }: Props) {
         {userLocation && <RecenterMap latlng={[userLocation.lat, userLocation.lng]} />}
 
         {/* Heatmap */}
-        {heatmapPoints.length > 0 && <HeatmapLayer points={data?.heatmap || []} />}
+        {data?.heatmap && data.heatmap.length > 0 && <HeatmapLayer points={data.heatmap} />}
 
         {/* User location */}
         {userLocation && <UserMarker position={[userLocation.lat, userLocation.lng]} />}
@@ -83,7 +79,7 @@ export default function MapWithWaypoints({ data }: Props) {
             </Tooltip>
           </LucideMarker>
         ))}
-        <ClickHandler />
+        <ClickHandler onLocationChange={onLocationChange} />
       </MapContainer>
 
       {selectedSpot && <SpotInformation spot={selectedSpot} onClose={() => setSelectedSpot(null)} />}

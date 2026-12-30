@@ -1,9 +1,17 @@
 'use client'
 
 import { useMap } from 'react-leaflet'
-import { useEffect } from 'react'
+import { memo, useEffect } from 'react'
 import L from 'leaflet'
 import { HeatmapPoint } from '@/lib/types'
+
+const DEFAULT_GRADIENT: Record<number, string> = {
+  0: '255,0,0', // red
+  0.4: '255,80,0', // reddish-orange
+  0.6: '255,180,0', // orange-yellow
+  0.8: '200,255,0', // yellow-green
+  1: '0,255,0', // green
+}
 
 interface LeafletHeatOverlayProps {
   points: HeatmapPoint[]
@@ -56,18 +64,12 @@ function getColorFromGradient(value: number, gradient: Record<number, string>, o
   return [...out, 255 * opacity]
 }
 
-export default function HeatmapLayer({
+const HeatmapLayer = memo(function HeatmapLayer({
   points,
   maxDistance = 0.02,
   blur = 15,
   opacity = 0.3,
-  gradient = {
-    0: '255,0,0', // red
-    0.4: '255,80,0', // reddish-orange
-    0.6: '255,180,0', // orange-yellow
-    0.8: '200,255,0', // yellow-green
-    1: '0,255,0', // green
-  },
+  gradient = DEFAULT_GRADIENT,
 }: LeafletHeatOverlayProps) {
   const map = useMap()
 
@@ -160,4 +162,6 @@ export default function HeatmapLayer({
   }, [map, points, maxDistance, blur, opacity, gradient])
 
   return null
-}
+})
+
+export default HeatmapLayer
