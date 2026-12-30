@@ -1,7 +1,7 @@
 'use client'
 
 import { useMap } from 'react-leaflet'
-import { useEffect } from 'react'
+import { memo, useEffect } from 'react'
 import L from 'leaflet'
 import type { HeatmapPoint } from '@/lib/types'
 import {
@@ -25,7 +25,7 @@ interface TileBoundsGridLayer extends L.GridLayer {
   _tileCoordsToBounds(coords: L.Coords): L.LatLngBounds
 }
 
-export default function HeatmapLayer({
+const HeatmapLayer = memo(function HeatmapLayer({
   points,
   maxDistance = 0.02,
   blur = 15,
@@ -144,4 +144,6 @@ export default function HeatmapLayer({
   }, [map, points, maxDistance, blur, opacity, gradient])
 
   return null
-}
+})
+
+export default HeatmapLayer

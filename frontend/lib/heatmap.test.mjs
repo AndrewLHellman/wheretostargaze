@@ -44,5 +44,5 @@ test('computeHeatmapMaxDistance enforces 0.02 floor and >= 1.25 * grid_spacing_d
 test('MapWithWaypoints passes scaled maxDistance to HeatmapLayer', () => {
   const source = readFileSync(new URL('../app/map/MapWithWaypoints.tsx', import.meta.url), 'utf8')
   assert.match(source, /computeHeatmapMaxDistance\(data\?\.grid_spacing_degrees\)/)
-  assert.match(source, /<HeatmapLayer\s+points=\{data\?\.heatmap \|\| \[\]\}\s+maxDistance=\{heatmapMaxDistance\}\s*\/>/)
+  assert.match(source, /<HeatmapLayer\s+points=\{data\.heatmap\}\s+maxDistance=\{heatmapMaxDistance\}\s*\/>/)
 })

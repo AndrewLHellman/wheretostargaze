@@ -1,5 +1,5 @@
 // UserLocationContext.tsx
-import { createContext, useContext, ReactNode } from 'react'
+import { createContext, useContext, useMemo, ReactNode } from 'react'
 import { useUserLocation } from '@/lib/useUserLocation'
 
 // 1️⃣ Define the shape of your location context
@@ -14,8 +14,9 @@ const UserLocationContext = createContext<UserLocationContextType | null>(null)
 
 // 3️⃣ Provider that uses your hook once and passes it down
 export function UserLocationProvider({ children }: { children: ReactNode }) {
-  const locationState = useUserLocation()
-  return <UserLocationContext.Provider value={locationState}>{children}</UserLocationContext.Provider>
+  const { location, error, onLocationChange } = useUserLocation()
+  const value = useMemo(() => ({ location, error, onLocationChange }), [location, error, onLocationChange])
+  return <UserLocationContext.Provider value={value}>{children}</UserLocationContext.Provider>
 }
 
 // 4️⃣ Custom hook to consume it safely
