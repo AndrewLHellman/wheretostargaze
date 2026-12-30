@@ -131,11 +131,14 @@ app.add_middleware(RequestLoggingMiddleware)
 
 app.add_middleware(CacheStatsMiddleware, log_every_n_requests=10)
 
+CORS_ALLOW_METHODS = ["GET", "POST", "OPTIONS"]
+CORS_ALLOW_HEADERS = ["Content-Type", "Accept"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.cors_allowed_origins,
+    allow_methods=CORS_ALLOW_METHODS,
+    allow_headers=CORS_ALLOW_HEADERS,
 )
 
 @app.on_event("startup")
