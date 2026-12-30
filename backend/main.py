@@ -27,7 +27,11 @@ from services.places import (
     close_places_http_client,
 )
 from services.cloud_cover import get_cloud_cover, get_cloud_quality_score
-from services.cloud_cover_strategy import get_cloud_cover_for_area, estimate_api_calls
+from services.cloud_cover_strategy import (
+    get_cloud_cover_for_area,
+    estimate_api_calls,
+    interpolate_cloud_cover_for_points,
+)
 from cache import get_cache_stats, cache_stats, init_redis, close_redis
 from services.get_astronomy_details import get_astronomy_details
 import traceback
@@ -153,6 +157,46 @@ async def shutdown_event():
     db.close()
     logger.info("All resources closed successfully")
 
+MAX_CUSTOM_SPOT_CLOUD_CONCURRENCY = 5
+
+
+async def _get_custom_spot_cloud_covers(
+    custom_spot_points: list[tuple[float, float]],
+    grid_points: list[tuple[float, float]],
+    grid_cloud_covers: list[float | None],
+) -> list[float | None]:
+    """
+    Reuse nearest-neighbor cloud cover interpolated from the area grid stage.
+    Fall back to bounded concurrent get_cloud_cover calls only when no valid
+    grid cloud-cover samples exist.
+    """
+    if not custom_spot_points:
+        return []
+
+    has_valid_grid_samples = any(
+        cloud is not None
+        for _, cloud in zip(grid_points, grid_cloud_covers)
+    )
+    if has_valid_grid_samples:
+        return interpolate_cloud_cover_for_points(
+            custom_spot_points,
+            grid_points,
+            grid_cloud_covers,
+        )
+
+    semaphore = asyncio.Semaphore(MAX_CUSTOM_SPOT_CLOUD_CONCURRENCY)
+
+    async def _fetch_bounded(lat: float, lon: float) -> float | None:
+        async with semaphore:
+            return await get_cloud_cover(lat, lon)
+
+    return list(
+        await asyncio.gather(
+            *(_fetch_bounded(lat, lon) for lat, lon in custom_spot_points)
+        )
+    )
+
+
 @app.post("/api/spots", response_model=SpotResponse)
 async def get_stargazing_spots(request: SpotRequest):
     try:
@@ -188,15 +232,26 @@ async def get_stargazing_spots(request: SpotRequest):
             get_light_pollution_score(lat, lon)
             for lat, lon in grid_points
         ]
-        pollution_scores = await asyncio.gather(*pollution_tasks)
-        all_tree_scores = await get_tree_density_scores_batch(grid_points + custom_spot_points)
+        custom_pollution_tasks = [
+            get_light_pollution_score(lat, lon)
+            for lat, lon in custom_spot_points
+        ]
+        (
+            pollution_scores,
+            custom_pollution_scores,
+            all_tree_scores,
+            cloud_covers,
+        ) = await asyncio.gather(
+            asyncio.gather(*pollution_tasks),
+            asyncio.gather(*custom_pollution_tasks),
+            get_tree_density_scores_batch(grid_points + custom_spot_points),
+            get_cloud_cover_for_area(
+                grid_points,
+                sample_strategy="sparse"
+            ),
+        )
         tree_scores = all_tree_scores[:len(grid_points)]
         custom_tree_scores = all_tree_scores[len(grid_points):]
-
-        cloud_covers = await get_cloud_cover_for_area(
-            grid_points,
-            sample_strategy="sparse"
-        )
 
         api_calls = estimate_api_calls(len(grid_points), "sparse")
         logger.info(f"Cloud cover: {api_calls} API calls for {len(grid_points)} points")
@@ -222,15 +277,22 @@ async def get_stargazing_spots(request: SpotRequest):
             for (lat, lon), score, cloud, tree in zip(grid_points, pollution_scores, cloud_covers, tree_scores)
         ]
 
-        best_spots = await find_best_stargazing_spots(
-            grid_points,
-            pollution_scores,
-            cloud_covers,
-            tree_scores,
-            pollution_weight=relative_pollution_weight,
-            cloud_weight=relative_cloud_weight,
-            tree_weight=relative_tree_weight,
-            max_spots=10
+        best_spots, custom_cloud_covers = await asyncio.gather(
+            find_best_stargazing_spots(
+                grid_points,
+                pollution_scores,
+                cloud_covers,
+                tree_scores,
+                pollution_weight=relative_pollution_weight,
+                cloud_weight=relative_cloud_weight,
+                tree_weight=relative_tree_weight,
+                max_spots=10
+            ),
+            _get_custom_spot_cloud_covers(
+                custom_spot_points,
+                grid_points,
+                cloud_covers,
+            ),
         )
 
         recommended_spots = [
@@ -250,12 +312,13 @@ async def get_stargazing_spots(request: SpotRequest):
             for spot in best_spots
         ]
 
-        i = 0
-        for spot in spots_in_polygon:
+        for spot, pollution, cloud_cover, tree_density in zip(
+            spots_in_polygon,
+            custom_pollution_scores,
+            custom_cloud_covers,
+            custom_tree_scores,
+        ):
             lat, lon = spot['lat'], spot['lon']
-            pollution = await get_light_pollution_score(lat, lon)
-            cloud_cover = await get_cloud_cover(lat, lon)
-            tree_density = custom_tree_scores[i]
             stargazing_score = calculate_stargazing_score(
                 pollution,
                 cloud_cover,
@@ -274,9 +337,7 @@ async def get_stargazing_spots(request: SpotRequest):
                 rating=None,
                 address='N/A',
                 google_place_id='N/A'
-
             ))
-            i += 1
 
         return SpotResponse(
             heatmap=heatmap,

@@ -128,6 +128,34 @@ def _interpolate_cloud_cover(
     return nearest_cloud
 
 
+def interpolate_cloud_cover_for_points(
+    target_points: List[Tuple[float, float]],
+    sample_points: List[Tuple[float, float]],
+    sample_clouds: List[Optional[float]],
+) -> List[Optional[float]]:
+    """
+    Interpolate cloud cover for target points from already-fetched area samples
+    using nearest-neighbor interpolation consistent with _interpolate_cloud_cover.
+    """
+    if not target_points:
+        return []
+
+    valid_points: List[Tuple[float, float]] = []
+    valid_clouds: List[Optional[float]] = []
+    for point, cloud in zip(sample_points, sample_clouds):
+        if cloud is not None:
+            valid_points.append(point)
+            valid_clouds.append(cloud)
+
+    if not valid_points:
+        return [None] * len(target_points)
+
+    return [
+        _interpolate_cloud_cover(lat, lon, valid_points, valid_clouds)
+        for lat, lon in target_points
+    ]
+
+
 def estimate_api_calls(num_grid_points: int, strategy: str) -> int:
     """
     Estimate how many API calls a strategy will use.
