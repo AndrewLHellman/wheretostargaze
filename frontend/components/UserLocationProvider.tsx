@@ -6,6 +6,7 @@ import { useUserLocation } from '@/lib/useUserLocation'
 interface UserLocationContextType {
   location: { lat: number; lng: number } | null
   error: string | null
+  isResolved: boolean
   onLocationChange: (loc: { lat: number; lng: number }) => void
 }
 
@@ -14,8 +15,11 @@ const UserLocationContext = createContext<UserLocationContextType | null>(null)
 
 // 3️⃣ Provider that uses your hook once and passes it down
 export function UserLocationProvider({ children }: { children: ReactNode }) {
-  const { location, error, onLocationChange } = useUserLocation()
-  const value = useMemo(() => ({ location, error, onLocationChange }), [location, error, onLocationChange])
+  const { location, error, isResolved, onLocationChange } = useUserLocation()
+  const value = useMemo(
+    () => ({ location, error, isResolved, onLocationChange }),
+    [location, error, isResolved, onLocationChange],
+  )
   return <UserLocationContext.Provider value={value}>{children}</UserLocationContext.Provider>
 }
 

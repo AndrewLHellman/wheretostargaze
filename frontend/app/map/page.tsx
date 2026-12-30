@@ -15,8 +15,8 @@ import NewSpotForm from '@/components/NewSpotForm'
 
 const HEADER_H = 56;
 
-function useIsMobile(breakpoint = 768) {
-  const [isMobile, setIsMobile] = useState(false);
+function useIsMobile(breakpoint = 768): boolean | null {
+  const [isMobile, setIsMobile] = useState<boolean | null>(null);
   // guard against SSR
   useEffect(() => {
     const mq = window.matchMedia(`(max-width: ${breakpoint - 1}px)`);
@@ -36,7 +36,7 @@ export default function MapPage() {
   return (
     <UserLocationProvider>
       {/* Mobile header */}
-      {isMobile && (
+      {isMobile === true && (
         <header
           className="fixed top-0 left-0 right-0 z-[60] bg-gray-950 text-white border-b border-white/10 px-3 flex items-center justify-between"
           style={{ height: HEADER_H }}
@@ -57,7 +57,7 @@ export default function MapPage() {
         style={{ height: isMobile ? '100svh' : '100vh', paddingTop: isMobile ? HEADER_H : 0 }}
       >
         {/* Desktop sidebar */}
-        {!isMobile && (
+        {isMobile === false && (
           <aside className="w-80 h-full flex-none bg-gray-900 text-white border-r border-gray-800 p-3 flex flex-col z-[30]">
             <SettingsMenu sidebar onResponse={setData} />
             <div className="mt-auto space-y-2">
@@ -77,7 +77,7 @@ export default function MapPage() {
       </div>
 
       {/* Mobile bottom sheet for Filters */}
-      {isMobile && (
+      {isMobile === true && (
         <BottomSheet
           open={sheetOpen}
           onClose={() => setSheetOpen(false)}
