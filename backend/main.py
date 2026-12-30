@@ -19,7 +19,7 @@ from services.light_pollution import (
 from services.places import calculate_stargazing_score, find_best_stargazing_spots
 from services.cloud_cover import get_cloud_cover, get_cloud_quality_score
 from services.cloud_cover_strategy import get_cloud_cover_for_area, estimate_api_calls
-from cache import get_cache_stats
+from cache import get_cache_stats, cache_stats, init_redis, close_redis
 from services.get_astronomy_details import get_astronomy_details
 import traceback
 import logging
@@ -32,7 +32,6 @@ from config import settings
 import os
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from cache import cache_stats
 import json
 
 # Create (or open) a database file
@@ -128,6 +127,8 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def startup_event():
+    logger.info("Initializing Redis cache...")
+    await init_redis()
     logger.info("Loading light pollution data...")
     load_light_pollution_data()
     logger.info("Loading tree density data...")
@@ -136,6 +137,7 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     logger.info("Shutting down and cleaning up resources...")
+    await close_redis()
     close_light_pollution_data()
     close_tree_density_data()
     db.close()
@@ -282,7 +284,7 @@ async def health():
 
 @app.get("/cache/stats")
 async def get_cache_stats_endpoint():
-    return get_cache_stats()
+    return await get_cache_stats()
 
 @app.get("/api/astronomy")
 async def get_astronomy(latitude: float, longitude: float, date: str = None, time: str = "20:00:00"):
