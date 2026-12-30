@@ -1,12 +1,17 @@
-import redis
+import asyncio
+import hashlib
+import inspect
 import json
 import logging
-from functools import wraps
-from typing import Optional, Callable, Any
-from config import settings
-import hashlib
-from datetime import datetime
 import threading
+from datetime import datetime
+from functools import wraps
+from typing import Any, Callable, Optional
+
+import redis.asyncio as aioredis
+from redis.exceptions import RedisError
+
+from config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -66,23 +71,120 @@ class CacheStats:
 
 cache_stats = CacheStats()
 
-# Initialize Redis client
-try:
-    redis_client = redis.Redis.from_url(
-        settings.redis_url,
-        decode_responses=True,
-        socket_connect_timeout=5
-    )
-    # Test connection
-    redis_client.ping()
-    print("✓ Redis connected successfully")
-    logger.info("Redis connected successfully")
-except (redis.ConnectionError, redis.TimeoutError) as e:
-    print(f"⚠ Redis connection failed: {e}")  # Keep print for startup visibility
-    print("  Running without cache")
-    logger.warning(f"⚠ Redis connection failed: {e}")
-    logger.warning("  Running without cache")
+# Async Redis client managed by FastAPI lifecycle hooks (init_redis / close_redis).
+# Remains None until initialized so importing this module never blocks on network I/O
+# and tests without lifespan hooks cleanly fall back to uncached execution.
+redis_client: Optional[aioredis.Redis] = None
+_managed_client: Optional[aioredis.Redis] = None
+_redis_client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_redis_client() -> Optional[aioredis.Redis]:
+    """
+    Return the active async Redis client if it is safe to use on the current event loop.
+
+    If a lifecycle-managed client was bound to an event loop that has since closed
+    (e.g. across multi-loop pytest runs), reset it to None to avoid RuntimeError.
+    Directly injected test mocks (where redis_client is not _managed_client) are
+    returned as-is.
+    """
+    global redis_client, _managed_client, _redis_client_loop
+
+    client = redis_client
+    if client is None:
+        return None
+
+    if client is _managed_client and _redis_client_loop is not None:
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+        if _redis_client_loop is not current_loop:
+            if _redis_client_loop.is_closed():
+                logger.warning("Redis client was bound to a closed event loop; resetting client")
+                redis_client = None
+                _managed_client = None
+                _redis_client_loop = None
+                return None
+            logger.warning("Redis client is bound to a different event loop; skipping cache")
+            return None
+
+    return client
+
+
+async def init_redis() -> Optional[aioredis.Redis]:
+    """
+    Initialize and verify the async Redis client during application startup.
+    Falls back cleanly to uncached operation if Redis is unavailable.
+    """
+    global redis_client, _managed_client, _redis_client_loop
+
+    current_loop = asyncio.get_running_loop()
+
+    # Clean up any previously managed client before creating a new one
+    if redis_client is not None:
+        await close_redis()
+
+    client: Optional[aioredis.Redis] = None
+    try:
+        client = aioredis.from_url(
+            settings.redis_url,
+            decode_responses=True,
+            socket_connect_timeout=5,
+        )
+        await client.ping()
+        redis_client = client
+        _managed_client = client
+        _redis_client_loop = current_loop
+        print("✓ Redis connected successfully")
+        logger.info("Redis connected successfully")
+        return redis_client
+    except (RedisError, OSError, asyncio.TimeoutError) as e:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+        print(f"⚠ Redis connection failed: {e}")  # Keep print for startup visibility
+        print("  Running without cache")
+        logger.warning(f"⚠ Redis connection failed: {e}")
+        logger.warning("  Running without cache")
+        redis_client = None
+        _managed_client = None
+        _redis_client_loop = None
+        return None
+
+
+async def close_redis() -> None:
+    """
+    Close the async Redis client and release its connection pool during shutdown.
+    """
+    global redis_client, _managed_client, _redis_client_loop
+
+    client = redis_client
+    bound_loop = _redis_client_loop if client is _managed_client else None
+
     redis_client = None
+    _managed_client = None
+    _redis_client_loop = None
+
+    if client is None:
+        return
+
+    if bound_loop is not None and bound_loop.is_closed():
+        return
+
+    try:
+        if hasattr(client, "aclose"):
+            await client.aclose()
+        elif hasattr(client, "close"):
+            result = client.close()
+            if inspect.isawaitable(result):
+                await result
+        logger.info("Redis connection closed")
+    except Exception as e:
+        logger.warning(f"Error closing Redis client: {e}")
 
 
 def generate_cache_key(prefix: str, *args, **kwargs) -> str:
@@ -107,8 +209,9 @@ def cache_response(ttl_seconds: int = 3600, prefix: str = "cache"):
     def decorator(func: Callable) -> Callable:
         @wraps(func)
         async def async_wrapper(*args, **kwargs) -> Any:
+            client = _get_redis_client()
             # If Redis is not available, just call the function
-            if redis_client is None:
+            if client is None:
                 return await func(*args, **kwargs)
 
             # Generate cache key
@@ -116,70 +219,44 @@ def cache_response(ttl_seconds: int = 3600, prefix: str = "cache"):
 
             try:
                 # Try to get from cache
-                cached = redis_client.get(cache_key)
+                cached = await client.get(cache_key)
                 if cached:
                     logger.debug(f"✓ Cache hit: {cache_key}")
                     cache_stats.record_hit(func.__name__)
                     return json.loads(cached)
+            except Exception as e:
+                logger.error(f"Cache error: {e}")
+                cache_stats.record_error()
+                # If cache read fails, still return the result
+                return await func(*args, **kwargs)
 
-                # Cache miss - call function
-                logger.debug(f"✗ Cache miss: {cache_key}")
-                cache_stats.record_miss(func.__name__)
-                result = await func(*args, **kwargs)
+            # Cache miss - call function
+            logger.debug(f"✗ Cache miss: {cache_key}")
+            cache_stats.record_miss(func.__name__)
+            result = await func(*args, **kwargs)
 
-                # Store in cache
-                redis_client.setex(
+            # Store in cache (fail-open if cache write fails)
+            try:
+                await client.setex(
                     cache_key,
                     ttl_seconds,
                     json.dumps(result, default=str)  # default=str handles non-serializable types
                 )
-
-                return result
-
             except Exception as e:
                 logger.error(f"Cache error: {e}")
                 cache_stats.record_error()
-                # If cache fails, still return the result
-                return await func(*args, **kwargs)
+
+            return result
 
         @wraps(func)
         def sync_wrapper(*args, **kwargs) -> Any:
-            # If Redis is not available, just call the function
-            if redis_client is None:
-                return func(*args, **kwargs)
-
-            # Generate cache key
-            cache_key = generate_cache_key(f"{prefix}:{func.__name__}", *args, **kwargs)
-
-            try:
-                # Try to get from cache
-                cached = redis_client.get(cache_key)
-                if cached:
-                    logger.debug(f"✓ Cache hit: {cache_key}")
-                    cache_stats.record_hit(func.__name__)
-                    return json.loads(cached)
-
-                # Cache miss - call function
-                logger.debug(f"✗ Cache miss: {cache_key}")
-                cache_stats.record_miss(func.__name__)
-                result = func(*args, **kwargs)
-
-                # Store in cache
-                redis_client.setex(
-                    cache_key,
-                    ttl_seconds,
-                    json.dumps(result, default=str)
-                )
-
-                return result
-
-            except Exception as e:
-                logger.error(f"Cache error: {e}")
-                cache_stats.record_error()
-                return func(*args, **kwargs)
+            raise RuntimeError(
+                f"@cache_response does not support synchronous function '{func.__name__}' "
+                "with the redis.asyncio client. Convert the function to async or configure "
+                "a dedicated synchronous Redis client."
+            )
 
         # Return appropriate wrapper based on whether function is async
-        import inspect
         if inspect.iscoroutinefunction(func):
             return async_wrapper
         else:
@@ -188,7 +265,7 @@ def cache_response(ttl_seconds: int = 3600, prefix: str = "cache"):
     return decorator
 
 
-def invalidate_cache(pattern: str) -> int:
+async def invalidate_cache(pattern: str) -> int:
     """
     Invalidate all cache keys matching a pattern.
 
@@ -198,13 +275,14 @@ def invalidate_cache(pattern: str) -> int:
     Returns:
         Number of keys deleted
     """
-    if redis_client is None:
+    client = _get_redis_client()
+    if client is None:
         return 0
 
     try:
-        keys = redis_client.keys(pattern)
+        keys = [key async for key in client.scan_iter(match=pattern)]
         if keys:
-            deleted = redis_client.delete(*keys)
+            deleted = await client.delete(*keys)
             logger.info(f"Invalidated {deleted} cache keys matching '{pattern}'")
             return deleted
         return 0
@@ -213,7 +291,7 @@ def invalidate_cache(pattern: str) -> int:
         return 0
 
 
-def get_cache_stats() -> dict:
+async def get_cache_stats() -> dict:
     """
     Get Redis cache statistics and aggregate hit/miss metrics.
     """
@@ -221,17 +299,19 @@ def get_cache_stats() -> dict:
         "cache_performance": cache_stats.get_stats()
     }
 
-    if redis_client is None:
+    client = _get_redis_client()
+    if client is None:
         stats["redis"] = {"status": "disconnected"}
         return stats
 
     try:
-        info = redis_client.info()
+        info = await client.info()
+        total_keys = await client.dbsize()
         stats["redis"] = {
             "status": "connected",
             "used_memory": info.get("used_memory_human"),
             "connected_clients": info.get("connected_clients"),
-            "total_keys": redis_client.dbsize(),
+            "total_keys": total_keys,
         }
     except Exception as e:
         stats["redis"] = {"status": "error", "message": str(e)}
