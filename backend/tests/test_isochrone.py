@@ -110,3 +110,161 @@ def test_search_area_geojson_structure(client, sample_request):
         assert "type" in data["search_area"]
         assert "coordinates" in data["search_area"]
         assert data["search_area"]["type"] == "Polygon"
+
+
+# --- Vectorized generate_grid_points parity & performance tests ---
+
+import math
+import statistics
+import time
+from shapely.geometry import Point, Polygon
+from services.isochrone import (
+    GLOBAL_GRID_SPACING_DEGREES,
+    generate_coarse_grid,
+    generate_grid_points,
+    get_radius_polygon,
+    snap_to_global_grid,
+)
+
+BENCHMARK_LAT = 38.9517
+BENCHMARK_LON = -92.3341
+
+
+def _legacy_generate_grid_points(
+    polygon: Polygon,
+    grid_spacing_degrees: float = GLOBAL_GRID_SPACING_DEGREES,
+):
+    """Reference legacy Python-loop implementation for exact parity verification."""
+    minlon, minlat, maxlon, maxlat = polygon.bounds
+    points = []
+    lat = math.floor(minlat / grid_spacing_degrees) * grid_spacing_degrees
+    while lat <= maxlat + grid_spacing_degrees:
+        lon = math.floor(minlon / grid_spacing_degrees) * grid_spacing_degrees
+        while lon <= maxlon + grid_spacing_degrees:
+            snapped_lat, snapped_lon = snap_to_global_grid(lat, lon, grid_spacing_degrees)
+            point = Point(snapped_lon, snapped_lat)
+            if polygon.contains(point) or polygon.boundary.distance(point) < grid_spacing_degrees * 0.1:
+                points.append((snapped_lat, snapped_lon))
+            lon += grid_spacing_degrees
+        lat += grid_spacing_degrees
+
+    if len(points) == 0:
+        center = polygon.centroid
+        points.append(snap_to_global_grid(center.y, center.x, grid_spacing_degrees))
+
+    return points
+
+
+def _make_irregular_polygon(
+    lat: float,
+    lon: float,
+    radius_miles: float,
+    num_vertices: int = 250,
+) -> Polygon:
+    """Create a deterministic irregular polygon mimicking an ORS isochrone."""
+    radius_degrees = radius_miles / 69.0
+    cos_lat = math.cos(math.radians(lat))
+    coords = []
+    for i in range(num_vertices):
+        angle = (2 * math.pi * i) / num_vertices
+        radius = radius_degrees * (0.85 + 0.15 * math.sin(5 * angle) + 0.08 * math.cos(11 * angle))
+        dlat = radius * math.cos(angle)
+        dlon = radius * math.sin(angle) / cos_lat
+        coords.append((lon + dlon, lat + dlat))
+    return Polygon(coords)
+
+
+class TestVectorizedGridGenerationParity:
+    @pytest.mark.parametrize("radius_miles", [15.0, 30.0, 60.0, 120.0])
+    def test_parity_with_legacy_32_vertex_circle(self, radius_miles):
+        polygon = get_radius_polygon(BENCHMARK_LAT, BENCHMARK_LON, radius_miles)
+        expected = _legacy_generate_grid_points(polygon, GLOBAL_GRID_SPACING_DEGREES)
+        actual = generate_grid_points(
+            polygon,
+            grid_spacing_degrees=GLOBAL_GRID_SPACING_DEGREES,
+            max_points=100_000,
+        )
+
+        assert set(actual) == set(expected)
+        assert len(actual) == len(set(actual)), "Grid points must not contain duplicates"
+        for lat, lon in actual:
+            assert type(lat) is float and type(lon) is float
+            assert lat == round(lat, 6)
+            assert lon == round(lon, 6)
+
+    @pytest.mark.parametrize("radius_miles", [15.0, 30.0, 60.0, 120.0])
+    def test_parity_with_legacy_250_vertex_irregular_polygon(self, radius_miles):
+        polygon = _make_irregular_polygon(BENCHMARK_LAT, BENCHMARK_LON, radius_miles, num_vertices=250)
+        expected = _legacy_generate_grid_points(polygon, GLOBAL_GRID_SPACING_DEGREES)
+        actual = generate_grid_points(
+            polygon,
+            grid_spacing_degrees=GLOBAL_GRID_SPACING_DEGREES,
+            max_points=100_000,
+        )
+
+        assert set(actual) == set(expected)
+        assert len(actual) == len(set(actual)), "Grid points must not contain duplicates"
+        for lat, lon in actual:
+            assert type(lat) is float and type(lon) is float
+            assert lat == round(lat, 6)
+            assert lon == round(lon, 6)
+
+    @pytest.mark.parametrize("poly_type", ["circle32", "irregular250"])
+    def test_parity_with_legacy_coarse_grid(self, poly_type):
+        if poly_type == "circle32":
+            polygon = get_radius_polygon(BENCHMARK_LAT, BENCHMARK_LON, 60.0)
+        else:
+            polygon = _make_irregular_polygon(BENCHMARK_LAT, BENCHMARK_LON, 60.0, num_vertices=250)
+
+        expected = _legacy_generate_grid_points(polygon, grid_spacing_degrees=0.1)
+        actual = generate_coarse_grid(polygon)
+
+        assert set(actual) == set(expected)
+        assert len(actual) == len(set(actual))
+
+    def test_tiny_00001_degree_fallback_polygon_returns_snapped_centroid(self):
+        # Matches get_isochrone_polygon's 0.0001-degree fallback square,
+        # placed strictly between 0.02-degree grid lines so 0 grid points intersect.
+        lat, lon, offset = 38.95, -92.33, 0.0001
+        tiny_polygon = Polygon(
+            [
+                (lon - offset, lat - offset),
+                (lon + offset, lat - offset),
+                (lon + offset, lat + offset),
+                (lon - offset, lat + offset),
+                (lon - offset, lat - offset),
+            ]
+        )
+
+        expected = _legacy_generate_grid_points(tiny_polygon, GLOBAL_GRID_SPACING_DEGREES)
+        actual = generate_grid_points(tiny_polygon, grid_spacing_degrees=GLOBAL_GRID_SPACING_DEGREES)
+
+        assert actual == expected
+        assert len(actual) == 1
+        assert actual[0] == snap_to_global_grid(tiny_polygon.centroid.y, tiny_polygon.centroid.x)
+
+    def test_120_mile_250_vertex_polygon_performance_regression(self):
+        """Regression test: 120-mile 250-vertex polygon must stay well below 734.98 ms baseline."""
+        polygon = _make_irregular_polygon(BENCHMARK_LAT, BENCHMARK_LON, 120.0, num_vertices=250)
+
+        # Warm up once
+        pts = generate_grid_points(
+            polygon,
+            grid_spacing_degrees=GLOBAL_GRID_SPACING_DEGREES,
+            max_points=100_000,
+        )
+        assert len(pts) > 20_000
+
+        timings_ms = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            generate_grid_points(
+                polygon,
+                grid_spacing_degrees=GLOBAL_GRID_SPACING_DEGREES,
+                max_points=100_000,
+            )
+            timings_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        median_ms = statistics.median(timings_ms)
+        # Legacy baseline is 734.98 ms; buffered vectorized implementation is ~14 ms
+        assert median_ms < 150.0, f"Expected < 150 ms (baseline 734.98 ms), got {median_ms:.2f} ms"
