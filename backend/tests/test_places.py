@@ -1,9 +1,12 @@
 import asyncio
+import math
 import time
 import httpx
 import pytest
+from shapely.geometry import Point, Polygon
 from unittest.mock import AsyncMock, MagicMock, patch
 from services.places import (
+    calculate_stargazing_score,
     search_nearby_places,
     find_best_stargazing_spots,
     get_places_http_client,
@@ -138,7 +141,15 @@ async def test_find_best_stargazing_spots_deduplicates_rounded_cells():
             }
         ]
 
-    with patch('services.places.search_nearby_places', side_effect=fake_search):
+    async def fake_pollution(lat, lon):
+        return 0.1 if round(lat, 1) == 39.0 else 0.4
+
+    async def fake_tree_batch(points):
+        return [0.1 for _ in points]
+
+    with patch('services.places.search_nearby_places', side_effect=fake_search), \
+         patch('services.places.get_light_pollution_score', side_effect=fake_pollution), \
+         patch('services.places.get_tree_density_scores_batch', side_effect=fake_tree_batch):
         spots = await find_best_stargazing_spots(
             grid_points,
             pollution_scores,
@@ -247,7 +258,7 @@ async def test_shutdown_event_closes_places_http_client():
 
 @pytest.mark.asyncio
 async def test_find_best_stargazing_spots_dict_copy_isolation():
-    """Points sharing a cell copy place dicts so earlier entries and cached dicts are never mutated."""
+    """Returned spot dicts are copied so cached place dicts are never mutated and null place_id is deduplicated."""
     # Both points snap to (39.0, -92.3)
     grid_points = [(38.96, -92.33), (38.99, -92.31)]
     pollution_scores = [0.2, 0.6]
@@ -268,7 +279,15 @@ async def test_find_best_stargazing_spots_dict_copy_isolation():
     async def fake_search(lat, lon, radius_meters=5000):
         return [shared_place]
 
-    with patch('services.places.search_nearby_places', side_effect=fake_search):
+    async def fake_pollution(lat, lon):
+        return 0.25
+
+    async def fake_tree_batch(points):
+        return [0.15 for _ in points]
+
+    with patch('services.places.search_nearby_places', side_effect=fake_search), \
+         patch('services.places.get_light_pollution_score', side_effect=fake_pollution), \
+         patch('services.places.get_tree_density_scores_batch', side_effect=fake_tree_batch):
         spots = await find_best_stargazing_spots(
             grid_points,
             pollution_scores,
@@ -277,22 +296,18 @@ async def test_find_best_stargazing_spots_dict_copy_isolation():
             max_spots=5,
         )
 
-    assert len(spots) == 2
-    assert spots[0] is not spots[1]
-    assert spots[0]['pollution_score'] == 0.2
+    assert len(spots) == 1
+    assert spots[0] is not shared_place
+    assert spots[0]['pollution_score'] == 0.25
     assert spots[0]['cloud_cover'] == 10.0
-    assert spots[0]['tree_density_score'] == 0.1
-    assert spots[1]['pollution_score'] == 0.6
-    assert spots[1]['cloud_cover'] == 40.0
-    assert spots[1]['tree_density_score'] == 0.5
-    assert spots[0]['stargazing_score'] > spots[1]['stargazing_score']
+    assert spots[0]['tree_density_score'] == 0.15
     # Original dict returned by search_nearby_places remains untouched
     assert shared_place == original_snapshot
 
 
 @pytest.mark.asyncio
 async def test_find_best_stargazing_spots_order_parity_and_max_spots():
-    """Preserves exact score ranking, priority_types order, deduplication, and max_spots truncation."""
+    """Preserves exact score ranking, priority_types tie-breaking, deduplication, and max_spots truncation."""
     grid_points = [
         (38.11, -92.11),  # Cell A: (38.1, -92.1), score rank #2
         (38.22, -92.22),  # Cell B: (38.2, -92.2), score rank #1
@@ -321,7 +336,21 @@ async def test_find_best_stargazing_spots_order_parity_and_max_spots():
     async def fake_search(lat, lon, radius_meters=5000):
         return cell_data[(round(lat, 1), round(lon, 1))]
 
-    with patch('services.places.search_nearby_places', side_effect=fake_search):
+    pollution_by_coord = {
+        (38.2, -92.2): 0.1,
+        (38.1, -92.1): 0.3,
+        (38.3, -92.3): 0.7,
+    }
+
+    async def fake_pollution(lat, lon):
+        return pollution_by_coord[(lat, lon)]
+
+    async def fake_tree_batch(points):
+        return [0.0 for _ in points]
+
+    with patch('services.places.search_nearby_places', side_effect=fake_search), \
+         patch('services.places.get_light_pollution_score', side_effect=fake_pollution), \
+         patch('services.places.get_tree_density_scores_batch', side_effect=fake_tree_batch):
         spots = await find_best_stargazing_spots(
             grid_points,
             pollution_scores,
@@ -358,9 +387,17 @@ async def test_find_best_stargazing_spots_isolates_cell_errors():
         }
         return resp
 
+    async def fake_pollution(lat, lon):
+        return 0.22
+
+    async def fake_tree_batch(points):
+        return [0.05 for _ in points]
+
     try:
         with patch('services.places.settings.google_places_api_key', 'test_key'), \
-             patch.object(httpx.AsyncClient, 'post', new=fake_post):
+             patch.object(httpx.AsyncClient, 'post', new=fake_post), \
+             patch('services.places.get_light_pollution_score', side_effect=fake_pollution), \
+             patch('services.places.get_tree_density_scores_batch', side_effect=fake_tree_batch):
             spots = await find_best_stargazing_spots(
                 grid_points,
                 pollution_scores,
@@ -369,7 +406,8 @@ async def test_find_best_stargazing_spots_isolates_cell_errors():
 
         assert len(spots) == 1
         assert spots[0]['name'] == 'Healthy Park'
-        assert spots[0]['pollution_score'] == 0.2
+        assert spots[0]['pollution_score'] == 0.22
+        assert spots[0]['tree_density_score'] == 0.05
     finally:
         await close_places_http_client()
 
@@ -436,4 +474,375 @@ async def test_regression_duplicate_cells_single_post_and_parallel_execution():
         assert len(spots) == 2
     finally:
         await close_places_http_client()
+
+
+@pytest.mark.asyncio
+async def test_find_best_stargazing_spots_filters_out_of_bounds_and_invalid_coords():
+    """Spots outside the search polygon or with invalid/missing coordinates are rejected."""
+    polygon = Polygon([
+        (-92.40, 38.90),
+        (-92.20, 38.90),
+        (-92.20, 39.10),
+        (-92.40, 39.10),
+    ])
+    grid_points = [(39.00, -92.30)]
+    pollution_scores = [0.2]
+
+    places = [
+        {
+            'name': 'Inside Dark Park',
+            'lat': 39.02,
+            'lon': -92.31,
+            'place_type': 'park',
+            'rating': None,
+            'address': 'Inside Rd',
+            'place_id': 'inside_1',
+        },
+        {
+            'name': 'Outside Far Park',
+            'lat': 39.15,
+            'lon': -92.30,
+            'place_type': 'campground',
+            'rating': None,
+            'address': 'Outside Rd',
+            'place_id': 'outside_1',
+        },
+        {
+            'name': 'On Boundary Park',
+            'lat': 38.90,
+            'lon': -92.30,
+            'place_type': 'park',
+            'rating': None,
+            'address': 'Boundary Rd',
+            'place_id': 'boundary_1',
+        },
+        {
+            'name': 'Missing Lat Park',
+            'lat': None,
+            'lon': -92.30,
+            'place_type': 'park',
+            'rating': None,
+            'address': None,
+            'place_id': 'no_lat',
+        },
+        {
+            'name': 'NaN Lon Park',
+            'lat': 39.01,
+            'lon': math.nan,
+            'place_type': 'park',
+            'rating': None,
+            'address': None,
+            'place_id': 'nan_lon',
+        },
+        {
+            'name': 'Bool Coord Park',
+            'lat': True,
+            'lon': -92.30,
+            'place_type': 'park',
+            'rating': None,
+            'address': None,
+            'place_id': 'bool_lat',
+        },
+    ]
+
+    async def fake_search(lat, lon, radius_meters=5000):
+        return places
+
+    scored_coords = []
+
+    async def fake_pollution(lat, lon):
+        scored_coords.append((lat, lon))
+        return 0.15
+
+    async def fake_tree_batch(points):
+        return [0.1 for _ in points]
+
+    with patch('services.places.search_nearby_places', side_effect=fake_search), \
+         patch('services.places.get_light_pollution_score', side_effect=fake_pollution), \
+         patch('services.places.get_tree_density_scores_batch', side_effect=fake_tree_batch):
+        spots = await find_best_stargazing_spots(
+            grid_points,
+            pollution_scores,
+            cloud_covers=[10.0],
+            tree_density_scores=[0.2],
+            max_spots=10,
+            polygon=polygon,
+        )
+
+    assert [s['place_id'] for s in spots] == ['inside_1']
+    assert scored_coords == [(39.02, -92.31)]
+    assert all(polygon.contains(Point(s['lon'], s['lat'])) for s in spots)
+
+
+@pytest.mark.asyncio
+async def test_find_best_stargazing_spots_rescores_exact_coordinates_and_reranks():
+    """Nearby urban park in a dark grid cell is re-scored at its own coordinates and ranked below a darker park."""
+    polygon = Polygon([
+        (-92.50, 38.70),
+        (-92.00, 38.70),
+        (-92.00, 39.20),
+        (-92.50, 39.20),
+    ])
+    # Grid point 0 has the best grid score, grid point 1 has a worse grid score
+    grid_points = [
+        (39.00, -92.30),  # Parent cell 1 (dark grid point, 5% cloud)
+        (38.80, -92.20),  # Parent cell 2 (moderately dark grid point, 20% cloud)
+        (39.04, -92.34),  # Bright urban grid point with 80% cloud
+    ]
+    pollution_scores = [0.10, 0.35, 0.90]
+    cloud_covers = [5.0, 20.0, 80.0]
+    tree_densities = [0.10, 0.30, 0.50]
+
+    # Cell (39.0, -92.3) returns an urban edge park closer to (39.04, -92.34)
+    # Cell (38.8, -92.2) returns a genuinely dark rural park
+    cell_data = {
+        (39.0, -92.3): [
+            {
+                'name': 'Urban Edge Park',
+                'lat': 39.045,
+                'lon': -92.345,
+                'place_type': 'campground',
+                'rating': None,
+                'address': 'City Edge',
+                'place_id': 'urban_park',
+            },
+        ],
+        (38.8, -92.2): [
+            {
+                'name': 'True Dark Hollow',
+                'lat': 38.805,
+                'lon': -92.205,
+                'place_type': 'park',
+                'rating': None,
+                'address': 'Rural Route',
+                'place_id': 'dark_park',
+            },
+        ],
+    }
+
+    async def fake_search(lat, lon, radius_meters=5000):
+        return cell_data.get((round(lat, 1), round(lon, 1)), [])
+
+    pollution_calls = []
+
+    async def fake_pollution(lat, lon):
+        pollution_calls.append((lat, lon))
+        if (lat, lon) == (39.045, -92.345):
+            return 0.85  # Bright urban park despite dark parent grid point
+        return 0.12  # Truly dark rural park
+
+    tree_batch_calls = []
+
+    async def fake_tree_batch(points):
+        tree_batch_calls.append(list(points))
+        return [0.60 if pt == (39.045, -92.345) else 0.15 for pt in points]
+
+    weights = dict(pollution_weight=0.6, cloud_weight=0.25, tree_weight=0.15)
+
+    with patch('services.places.search_nearby_places', side_effect=fake_search), \
+         patch('services.places.get_light_pollution_score', side_effect=fake_pollution), \
+         patch('services.places.get_tree_density_scores_batch', side_effect=fake_tree_batch), \
+         patch('services.cloud_cover.get_cloud_cover', new=AsyncMock(side_effect=AssertionError("Should not call weather API"))):
+        spots = await find_best_stargazing_spots(
+            grid_points,
+            pollution_scores,
+            cloud_covers=cloud_covers,
+            tree_density_scores=tree_densities,
+            max_spots=10,
+            polygon=polygon,
+            **weights,
+        )
+
+    assert [s['place_id'] for s in spots] == ['dark_park', 'urban_park']
+
+    # Verify exact-coordinate evaluation occurred for each spot's own coords
+    assert set(pollution_calls) == {(39.045, -92.345), (38.805, -92.205)}
+    assert len(tree_batch_calls) == 1
+    assert set(tree_batch_calls[0]) == {(39.045, -92.345), (38.805, -92.205)}
+
+    dark_spot, urban_spot = spots[0], spots[1]
+    assert dark_spot['pollution_score'] == 0.12
+    assert dark_spot['tree_density_score'] == 0.15
+    assert dark_spot['cloud_cover'] == 20.0  # Nearest grid sample is (38.80, -92.20)
+    assert dark_spot['stargazing_score'] == pytest.approx(
+        calculate_stargazing_score(0.12, 20.0, 0.15, **weights)
+    )
+
+    assert urban_spot['pollution_score'] == 0.85
+    assert urban_spot['tree_density_score'] == 0.60
+    assert urban_spot['cloud_cover'] == 80.0  # Nearest grid sample is (39.04, -92.34)
+    assert urban_spot['stargazing_score'] == pytest.approx(
+        calculate_stargazing_score(0.85, 80.0, 0.60, **weights)
+    )
+    assert dark_spot['stargazing_score'] > urban_spot['stargazing_score']
+
+
+@pytest.mark.asyncio
+async def test_find_best_stargazing_spots_deduplicates_null_and_empty_place_ids():
+    """Places lacking place_id are deduplicated by normalized name and 4-decimal coordinates across cells."""
+    grid_points = [(39.00, -92.30), (38.80, -92.20)]
+    pollution_scores = [0.2, 0.3]
+
+    cell_data = {
+        (39.0, -92.3): [
+            {
+                'name': '  Starry   Ridge Park ',
+                'lat': 38.91234,
+                'lon': -92.25674,
+                'place_type': 'park',
+                'rating': None,
+                'address': 'Ridge Rd',
+                'place_id': None,
+            },
+            {
+                'name': 'starry ridge park',
+                'lat': 38.91231,  # Rounds to 38.9123
+                'lon': -92.25671,  # Rounds to -92.2567
+                'place_type': 'park',
+                'rating': None,
+                'address': 'Ridge Rd',
+                'place_id': '',
+            },
+        ],
+        (38.8, -92.2): [
+            {
+                'name': 'STARRY RIDGE PARK',
+                'lat': 38.91233,
+                'lon': -92.25672,
+                'place_type': 'park',
+                'rating': None,
+                'address': 'Ridge Rd',
+                'place_id': '   ',
+            },
+            {
+                'name': 'Starry Ridge Park',
+                'lat': 38.9200,  # Different coordinates -> distinct spot
+                'lon': -92.2500,
+                'place_type': 'park',
+                'rating': None,
+                'address': 'North Ridge Rd',
+                'place_id': None,
+            },
+        ],
+    }
+
+    async def fake_search(lat, lon, radius_meters=5000):
+        return cell_data[(round(lat, 1), round(lon, 1))]
+
+    async def fake_pollution(lat, lon):
+        return 0.2
+
+    async def fake_tree_batch(points):
+        return [0.1 for _ in points]
+
+    with patch('services.places.search_nearby_places', side_effect=fake_search), \
+         patch('services.places.get_light_pollution_score', side_effect=fake_pollution), \
+         patch('services.places.get_tree_density_scores_batch', side_effect=fake_tree_batch):
+        spots = await find_best_stargazing_spots(
+            grid_points,
+            pollution_scores,
+            max_spots=10,
+        )
+
+    assert len(spots) == 2
+    assert {(round(s['lat'], 4), round(s['lon'], 4)) for s in spots} == {
+        (38.9123, -92.2567),
+        (38.9200, -92.2500),
+    }
+
+
+def test_api_spots_passes_polygon_and_returns_in_bounds_rescored_spots():
+    """POST /api/spots passes the search polygon into find_best_stargazing_spots and returns only in-bounds rescored spots."""
+    from fastapi.testclient import TestClient
+    import main
+
+    polygon = Polygon([
+        (-92.40, 38.90),
+        (-92.20, 38.90),
+        (-92.20, 39.10),
+        (-92.40, 39.10),
+    ])
+    grid_points = [(39.00, -92.30), (38.95, -92.25)]
+
+    mock_locations = MagicMock()
+    mock_locations.all.return_value = []
+
+    async def fake_search(lat, lon, radius_meters=5000):
+        return [
+            {
+                'name': 'Outside Park',
+                'lat': 39.25,
+                'lon': -92.30,
+                'place_type': 'campground',
+                'rating': None,
+                'address': 'Far Away',
+                'place_id': 'out_1',
+            },
+            {
+                'name': 'Inside Bright Park',
+                'lat': 39.01,
+                'lon': -92.31,
+                'place_type': 'campground',
+                'rating': None,
+                'address': 'Near City',
+                'place_id': 'in_bright',
+            },
+            {
+                'name': 'Inside Dark Park',
+                'lat': 38.96,
+                'lon': -92.26,
+                'place_type': 'park',
+                'rating': None,
+                'address': 'Dark Valley',
+                'place_id': 'in_dark',
+            },
+        ]
+
+    async def fake_pollution(lat, lon):
+        if (lat, lon) == (39.01, -92.31):
+            return 0.80
+        if (lat, lon) == (38.96, -92.26):
+            return 0.10
+        return 0.20
+
+    async def fake_tree_batch(points):
+        return [0.50 if pt == (39.01, -92.31) else 0.10 for pt in points]
+
+    async def fake_cloud_area(points, sample_strategy="sparse"):
+        return [15.0 for _ in points]
+
+    with (
+        patch.object(main, "locations", mock_locations),
+        patch.object(main, "get_search_area", new=AsyncMock(return_value=polygon)),
+        patch.object(main, "generate_grid_points", return_value=grid_points),
+        patch.object(main, "get_light_pollution_score", side_effect=fake_pollution),
+        patch.object(main, "get_tree_density_scores_batch", side_effect=fake_tree_batch),
+        patch.object(main, "get_cloud_cover_for_area", side_effect=fake_cloud_area),
+        patch("services.places.search_nearby_places", side_effect=fake_search),
+        patch("services.places.get_light_pollution_score", side_effect=fake_pollution),
+        patch("services.places.get_tree_density_scores_batch", side_effect=fake_tree_batch),
+    ):
+        client = TestClient(main.app)
+        response = client.post(
+            "/api/spots",
+            json={
+                "latitude": 39.0,
+                "longitude": -92.3,
+                "drive_time_minutes": 45,
+                "pollution_weight": 60,
+                "cloud_weight": 20,
+                "tree_weight": 20,
+            },
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    spots = body["recommended_spots"]
+    assert [s["google_place_id"] for s in spots] == ["in_dark", "in_bright"]
+    assert all(polygon.contains(Point(s["lon"], s["lat"])) for s in spots)
+    assert spots[0]["pollution_score"] == 0.10
+    assert spots[0]["tree_density_score"] == 0.10
+    assert spots[1]["pollution_score"] == 0.80
+    assert spots[1]["tree_density_score"] == 0.50
+    assert spots[0]["stargazing_score"] > spots[1]["stargazing_score"]
 

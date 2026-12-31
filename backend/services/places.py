@@ -1,9 +1,14 @@
 import asyncio
+import math
 import httpx
-from typing import Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional
 import logging
+from shapely.geometry import Point
 from config import settings
 from cache import cache_response
+from services.cloud_cover_strategy import interpolate_cloud_cover_for_points
+from services.light_pollution import get_light_pollution_score
+from services.tree_density import get_tree_density_scores_batch
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +190,32 @@ async def _search_nearby_places_impl(lat: float, lon: float, radius_meters: int 
 
     return places
 
+def _has_valid_coordinates(lat: Any, lon: Any) -> bool:
+    """Return True if lat/lon are finite numbers within valid WGS84 bounds."""
+    if (
+        isinstance(lat, bool)
+        or isinstance(lon, bool)
+        or not isinstance(lat, (int, float))
+        or not isinstance(lon, (int, float))
+    ):
+        return False
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return False
+    return -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+
+
+def _candidate_dedup_key(place: dict, lat: float, lon: float) -> tuple:
+    """Return a deduplication key using place_id when present, else normalized name + rounded coords."""
+    place_id = place.get('place_id')
+    if isinstance(place_id, str):
+        place_id = place_id.strip()
+    if place_id:
+        return ('place_id', place_id)
+
+    normalized_name = ' '.join(place['name'].strip().lower().split())
+    return ('fallback', normalized_name, round(lat, 4), round(lon, 4))
+
+
 async def find_best_stargazing_spots(
     grid_points: List[Tuple[float, float]],
     pollution_scores: List[float],
@@ -193,8 +224,12 @@ async def find_best_stargazing_spots(
     max_spots: int = 10,
     pollution_weight: float = 0.5,
     cloud_weight: float = 0.25,
-    tree_weight: float = 0.25
+    tree_weight: float = 0.25,
+    polygon: Optional[Any] = None,
 ) -> List[dict]:
+    if max_spots <= 0 or not grid_points:
+        return []
+
     if cloud_covers is None:
         cloud_covers = [None] * len(grid_points)
     if tree_density_scores is None:
@@ -232,43 +267,77 @@ async def find_best_stargazing_spots(
     cell_results = await asyncio.gather(
         *(fetch_cell_places(cell_lat, cell_lon) for cell_lat, cell_lon in unique_cells)
     )
-    places_by_cell: Dict[Tuple[float, float], List[dict]] = dict(
-        zip(unique_cells, cell_results)
-    )
-
-    recommended_spots = []
-    seen_places = set()
 
     priority_types = ['campground', 'park', 'point_of_interest']
 
-    def place_priority(place):
+    def place_priority(place: dict) -> int:
         try:
-            return priority_types.index(place['place_type'])
+            return priority_types.index(place.get('place_type'))
         except ValueError:
             return len(priority_types)
 
-    for (lat, lon), pollution, cloud, tree_density, combined_score in top_points:
-        cell = (round(lat, 1), round(lon, 1))
-        places = places_by_cell.get(cell, [])
-        places_sorted = sorted(places, key=place_priority)
+    candidates: List[dict] = []
+    seen_places = set()
 
-        for place in places_sorted:
-            place_id = place.get('place_id')
-
-            if not place['name'] or (place_id and place_id in seen_places):
+    for places in cell_results:
+        for place in sorted(places, key=place_priority):
+            name = place.get('name')
+            if not isinstance(name, str) or not name.strip():
                 continue
 
-            if place_id:
-                seen_places.add(place_id)
+            raw_lat = place.get('lat')
+            raw_lon = place.get('lon')
+            if not _has_valid_coordinates(raw_lat, raw_lon):
+                continue
+
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+
+            if polygon is not None and not polygon.contains(Point(lon, lat)):
+                continue
+
+            dedup_key = _candidate_dedup_key(place, lat, lon)
+            if dedup_key in seen_places:
+                continue
+            seen_places.add(dedup_key)
 
             spot = dict(place)
-            spot['pollution_score'] = pollution
-            spot['cloud_cover'] = cloud
-            spot['tree_density_score'] = tree_density
-            spot['stargazing_score'] = combined_score
-            recommended_spots.append(spot)
+            spot['lat'] = lat
+            spot['lon'] = lon
+            candidates.append(spot)
 
-            if len(recommended_spots) >= max_spots:
-                return recommended_spots
+    if not candidates:
+        return []
 
-    return recommended_spots
+    candidate_coords = [(spot['lat'], spot['lon']) for spot in candidates]
+
+    candidate_pollution_scores, candidate_tree_scores = await asyncio.gather(
+        asyncio.gather(*(get_light_pollution_score(lat, lon) for lat, lon in candidate_coords)),
+        get_tree_density_scores_batch(candidate_coords),
+    )
+    candidate_cloud_covers = interpolate_cloud_cover_for_points(
+        candidate_coords,
+        grid_points,
+        cloud_covers,
+    )
+
+    for spot, pollution, cloud, tree_density in zip(
+        candidates,
+        candidate_pollution_scores,
+        candidate_cloud_covers,
+        candidate_tree_scores,
+    ):
+        spot['pollution_score'] = pollution
+        spot['cloud_cover'] = cloud
+        spot['tree_density_score'] = tree_density
+        spot['stargazing_score'] = calculate_stargazing_score(
+            pollution,
+            cloud,
+            tree_density,
+            pollution_weight=pollution_weight,
+            cloud_weight=cloud_weight,
+            tree_weight=tree_weight,
+        )
+
+    candidates.sort(key=lambda spot: (-spot['stargazing_score'], place_priority(spot)))
+    return candidates[:max_spots]
