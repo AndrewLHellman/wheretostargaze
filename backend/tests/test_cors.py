@@ -150,6 +150,19 @@ class TestCorsMiddlewareBehavior:
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert "Disallowed CORS method" in response.text
 
+    def test_preflight_allowed_origin_with_auth_headers(self, client):
+        origin = "http://localhost:3000"
+        response = client.options(
+            "/api/spots/custom",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Content-Type, Authorization, X-Custom-Spot-Token",
+            },
+        )
+        assert response.status_code == status.HTTP_200_OK
+        assert response.headers.get("access-control-allow-origin") == origin
+
     def test_preflight_disallowed_header_rejected(self, client):
         response = client.options(
             "/api/spots/custom",

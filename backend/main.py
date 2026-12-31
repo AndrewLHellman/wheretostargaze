@@ -3,9 +3,12 @@ import os
 # This prevents memory leaks from GDAL's internal caching on low-memory servers
 os.environ.setdefault('GDAL_CACHEMAX', '64')  # 64 MB max cache
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 from shapely.geometry import Point
 from models.schemas import CustomSpot, HeatmapPoint, SpotRequest, SpotResponse, RecommendedSpot
 from services.isochrone import (
@@ -32,12 +35,17 @@ from services.cloud_cover_strategy import (
     estimate_api_calls,
     interpolate_cloud_cover_for_points,
 )
-from cache import get_cache_stats, cache_stats, init_redis, close_redis
+from cache import get_cache_stats, cache_stats, init_redis, close_redis, _get_redis_client
 from services.get_astronomy_details import get_astronomy_details
+from collections import deque
+import hmac
+import math
+import time
 import traceback
 import logging
 import asyncio
 from datetime import datetime
+from typing import Any
 from services.tree_density import load_tree_density_data, close_tree_density_data, get_tree_density_scores_batch
 from services.conversion_utils import relative_weight
 from tinydb import TinyDB, Query
@@ -66,6 +74,28 @@ app = FastAPI(
     description="Find the best stargazing spots near you",
     version="1.0.0",
 )
+
+
+def _sanitize_for_json(value: Any) -> Any:
+    """Replace non-finite floats (NaN/Inf) with string representations for JSON responses."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_for_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_for_json(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_for_json(v) for v in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(request: Request, exc: RequestValidationError):
+    sanitized_errors = _sanitize_for_json(exc.errors())
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={"detail": jsonable_encoder(sanitized_errors)},
+    )
 
 # Middleware to log cache stats periodically
 class CacheStatsMiddleware(BaseHTTPMiddleware):
@@ -132,7 +162,7 @@ app.add_middleware(RequestLoggingMiddleware)
 app.add_middleware(CacheStatsMiddleware, log_every_n_requests=10)
 
 CORS_ALLOW_METHODS = ["GET", "POST", "OPTIONS"]
-CORS_ALLOW_HEADERS = ["Content-Type", "Accept"]
+CORS_ALLOW_HEADERS = ["Content-Type", "Accept", "Authorization", "X-Custom-Spot-Token"]
 
 app.add_middleware(
     CORSMiddleware,
@@ -161,6 +191,172 @@ async def shutdown_event():
     logger.info("All resources closed successfully")
 
 MAX_CUSTOM_SPOT_CLOUD_CONCURRENCY = 5
+MAX_CUSTOM_SPOTS_PER_SEARCH = 10
+MAX_CUSTOM_SPOT_NAME_LENGTH = 100
+MAX_RATE_LIMIT_TRACKED_CLIENTS = 1000
+
+_in_memory_rate_limits: dict[str, deque[float]] = {}
+
+
+def _is_valid_custom_spot_record(spot: Any) -> bool:
+    """Validate a persisted custom spot record from spots.json before use."""
+    if not isinstance(spot, dict):
+        return False
+
+    lat = spot.get("lat")
+    lon = spot.get("lon")
+    name = spot.get("name")
+
+    if (
+        isinstance(lat, bool)
+        or isinstance(lon, bool)
+        or not isinstance(lat, (int, float))
+        or not isinstance(lon, (int, float))
+    ):
+        return False
+
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return False
+
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return False
+
+    if not isinstance(name, str):
+        return False
+
+    stripped_name = name.strip()
+    if not (1 <= len(stripped_name) <= MAX_CUSTOM_SPOT_NAME_LENGTH):
+        return False
+
+    return True
+
+
+def _filter_valid_custom_spots_in_polygon(
+    custom_spots: list[Any],
+    polygon: Any,
+    max_spots: int = MAX_CUSTOM_SPOTS_PER_SEARCH,
+) -> list[dict]:
+    """
+    Filter persisted custom spots to valid records within the search polygon,
+    capped to at most max_spots entries to bound downstream API/raster fan-out.
+    """
+    if max_spots <= 0:
+        return []
+
+    matched: list[dict] = []
+    for spot in custom_spots:
+        if not _is_valid_custom_spot_record(spot):
+            continue
+        if polygon.contains(Point(spot["lon"], spot["lat"])):
+            matched.append(
+                {
+                    "name": spot["name"].strip(),
+                    "lat": float(spot["lat"]),
+                    "lon": float(spot["lon"]),
+                }
+            )
+            if len(matched) >= max_spots:
+                break
+    return matched
+
+
+def _extract_write_token(request: Request) -> str | None:
+    """Extract bearer or custom header token from the incoming request."""
+    auth_header = request.headers.get("authorization")
+    if auth_header:
+        parts = auth_header.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip() or None
+
+    header_token = request.headers.get("x-custom-spot-token")
+    if header_token:
+        return header_token.strip() or None
+
+    return None
+
+
+def require_custom_spot_write_auth(request: Request) -> None:
+    """Require a configured server-side write token for custom spot mutations."""
+    expected_token = (settings.custom_spot_write_token or "").strip()
+    if not expected_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Custom spot writes are disabled",
+        )
+
+    provided_token = _extract_write_token(request)
+    if not provided_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not hmac.compare_digest(provided_token, expected_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid authentication credentials",
+        )
+
+
+def _check_in_memory_rate_limit(
+    client_id: str,
+    max_requests: int,
+    window_seconds: int,
+) -> bool:
+    """Return True if the request is allowed under the in-memory sliding window."""
+    now = time.monotonic()
+    cutoff = now - window_seconds
+
+    if len(_in_memory_rate_limits) >= MAX_RATE_LIMIT_TRACKED_CLIENTS and client_id not in _in_memory_rate_limits:
+        expired_clients = [
+            cid
+            for cid, timestamps in _in_memory_rate_limits.items()
+            if not timestamps or timestamps[-1] <= cutoff
+        ]
+        for cid in expired_clients:
+            del _in_memory_rate_limits[cid]
+
+    bucket = _in_memory_rate_limits.setdefault(client_id, deque())
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+
+    if len(bucket) >= max_requests:
+        return False
+
+    bucket.append(now)
+    return True
+
+
+async def enforce_custom_spot_rate_limit(request: Request) -> None:
+    """Enforce per-client rate limiting using Redis with clean in-memory fallback."""
+    max_requests = settings.custom_spot_rate_limit_max_requests
+    window_seconds = settings.custom_spot_rate_limit_window_seconds
+    client_id = request.client.host if request.client and request.client.host else "unknown"
+
+    client = _get_redis_client()
+    if client is not None:
+        key = f"rate_limit:custom_spot:{client_id}"
+        try:
+            count = await client.incr(key)
+            if count == 1:
+                await client.expire(key, window_seconds)
+            if count > max_requests:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Rate limit exceeded. Try again later.",
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning(f"Redis rate limit check failed, falling back to in-memory limiter: {e}")
+
+    if not _check_in_memory_rate_limit(client_id, max_requests, window_seconds):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded. Try again later.",
+        )
 
 
 async def _get_custom_spot_cloud_covers(
@@ -225,10 +421,11 @@ async def get_stargazing_spots(request: SpotRequest):
         grid_points = generate_grid_points(polygon, grid_spacing_degrees=grid_spacing_degrees)
 
         custom_spots = locations.all() # type: ignore
-        spots_in_polygon = [
-            spot for spot in custom_spots
-            if polygon.contains(Point(spot['lon'], spot['lat']))
-        ]
+        spots_in_polygon = _filter_valid_custom_spots_in_polygon(
+            custom_spots,
+            polygon,
+            max_spots=MAX_CUSTOM_SPOTS_PER_SEARCH,
+        )
         custom_spot_points = [(spot['lat'], spot['lon']) for spot in spots_in_polygon]
 
         pollution_tasks = [
@@ -326,7 +523,9 @@ async def get_stargazing_spots(request: SpotRequest):
                 pollution,
                 cloud_cover,
                 tree_density,
-                pollution,
+                pollution_weight=relative_pollution_weight,
+                cloud_weight=relative_cloud_weight,
+                tree_weight=relative_tree_weight,
             )
             recommended_spots.append(RecommendedSpot(
                 name=spot['name'],
@@ -432,20 +631,33 @@ async def debug_test_location(lat: float = 38.9634, lon: float = -92.3293):
         }
 
 class CustomSpotBody(BaseModel):
-    lat: float
-    lon: float
-    name: str
+    model_config = ConfigDict(str_strip_whitespace=True)
 
-@app.post("/api/spots/custom")
+    lat: float = Field(..., ge=-90, le=90, allow_inf_nan=False)
+    lon: float = Field(..., ge=-180, le=180, allow_inf_nan=False)
+    name: str = Field(..., min_length=1, max_length=MAX_CUSTOM_SPOT_NAME_LENGTH)
+
+
+@app.post(
+    "/api/spots/custom",
+    status_code=status.HTTP_201_CREATED,
+    response_model=CustomSpot,
+    dependencies=[
+        Depends(require_custom_spot_write_auth),
+        Depends(enforce_custom_spot_rate_limit),
+    ],
+)
 async def add_custom_spot(body: CustomSpotBody):
-    locations.insert({
-        'name': body.name,
-        'lat': body.lat,
-        'lon': body.lon
-    })
-    return locations.all()
+    if len(locations) >= settings.custom_spot_max_records:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Maximum number of custom spots reached",
+        )
 
-# debug delete
-@app.delete("/api/spots/custom")
-async def delete_custom_spots():
-    return locations.remove()
+    new_spot = {
+        "name": body.name,
+        "lat": body.lat,
+        "lon": body.lon,
+    }
+    locations.insert(new_spot)
+    return new_spot

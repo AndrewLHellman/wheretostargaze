@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List
 
 class SpotRequest(BaseModel):
@@ -38,6 +38,8 @@ class SpotResponse(BaseModel):
     grid_spacing_degrees: Optional[float] = None
 
 class CustomSpot(BaseModel):
-    lat: float
-    lon: float
-    name: str
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    lat: float = Field(..., ge=-90, le=90, allow_inf_nan=False)
+    lon: float = Field(..., ge=-180, le=180, allow_inf_nan=False)
+    name: str = Field(..., min_length=1, max_length=100)

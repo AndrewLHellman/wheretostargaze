@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     cors_allowed_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: list(DEFAULT_CORS_ALLOWED_ORIGINS)
     )
+    custom_spot_write_token: Optional[str] = None
+    custom_spot_max_records: int = 100
+    custom_spot_rate_limit_max_requests: int = 10
+    custom_spot_rate_limit_window_seconds: int = 60
     model_config = {
         "env_file": ".env"
     }
