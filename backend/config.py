@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     tree_density_data_path: str = str(_tree_data_path)
     log_level: str = "INFO"  # Can be: DEBUG, INFO, WARNING, ERROR, CRITICAL
     enable_debug_endpoints: bool = False
+    custom_spot_write_token: Optional[str] = None
+    custom_spot_max_records: int = 100
+    custom_spot_rate_limit_max_requests: int = 10
+    custom_spot_rate_limit_window_seconds: int = 60
     model_config = {
         "env_file": ".env"
     }

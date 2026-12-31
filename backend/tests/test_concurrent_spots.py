@@ -225,7 +225,9 @@ def test_custom_spots_run_concurrently_and_reuse_interpolated_cloud_cover():
             expected_pollution,
             expected_cloud,
             expected_tree,
-            expected_pollution,
+            pollution_weight=0.5,
+            cloud_weight=0.25,
+            tree_weight=0.25,
         )
         assert spot["pollution_score"] == expected_pollution
         assert spot["cloud_cover"] == expected_cloud
