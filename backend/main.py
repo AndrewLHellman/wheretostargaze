@@ -274,11 +274,14 @@ app.add_middleware(RequestLoggingMiddleware)
 
 app.add_middleware(CacheStatsMiddleware, log_every_n_requests=10)
 
+CORS_ALLOW_METHODS = ["GET", "POST", "OPTIONS"]
+CORS_ALLOW_HEADERS = ["Content-Type", "Accept", "Authorization", "X-Custom-Spot-Token"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.cors_allowed_origins,
+    allow_methods=CORS_ALLOW_METHODS,
+    allow_headers=CORS_ALLOW_HEADERS,
 )
 
 @app.on_event("startup")
@@ -596,7 +599,8 @@ async def get_stargazing_spots(request: SpotRequest):
                 pollution_weight=relative_pollution_weight,
                 cloud_weight=relative_cloud_weight,
                 tree_weight=relative_tree_weight,
-                max_spots=10
+                max_spots=10,
+                polygon=polygon,
             ),
             _get_custom_spot_cloud_covers(
                 custom_spot_points,
