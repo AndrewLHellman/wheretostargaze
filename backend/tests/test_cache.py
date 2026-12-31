@@ -1,11 +1,16 @@
 import asyncio
 import inspect
+import logging
+import shlex
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlsplit
 
 import pytest
 import redis.asyncio as aioredis
+import yaml
 from fastapi.testclient import TestClient
 
 import cache
@@ -423,3 +428,108 @@ async def test_concurrent_heartbeat_no_event_loop_stall_regression():
     assert blocking_stall_ms > 100.0, (
         f"Expected blocking mock to stall event loop > 100 ms, got {blocking_stall_ms:.2f} ms"
     )
+
+
+def test_docker_compose_redis_binds_loopback_and_requires_auth():
+    """Verify docker-compose.yml binds Redis exclusively to 127.0.0.1 and enables --requirepass."""
+    compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+    compose_data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+
+    redis_service = compose_data["services"]["redis"]
+
+    ports = redis_service.get("ports", [])
+    assert ports, "Redis service must declare explicit port bindings"
+    for port in ports:
+        if isinstance(port, str):
+            assert port.startswith("127.0.0.1:"), (
+                f"Redis port mapping {port!r} must bind exclusively to 127.0.0.1"
+            )
+        elif isinstance(port, dict):
+            assert port.get("host_ip") == "127.0.0.1", (
+                f"Redis port mapping {port!r} must set host_ip to 127.0.0.1"
+            )
+        else:
+            pytest.fail(f"Unexpected port mapping format: {port!r}")
+
+    command = redis_service.get("command")
+    assert command, "Redis service must specify a command with authentication enabled"
+    tokens = shlex.split(command) if isinstance(command, str) else list(command)
+    assert "--requirepass" in tokens, "Redis command must include --requirepass"
+    requirepass_idx = tokens.index("--requirepass")
+    assert requirepass_idx + 1 < len(tokens), "--requirepass must be followed by a password value"
+    password_arg = tokens[requirepass_idx + 1]
+    assert "REDIS_PASSWORD" in password_arg and ":?" in password_arg, (
+        f"--requirepass argument {password_arg!r} must require REDIS_PASSWORD to be set"
+    )
+
+
+def test_env_example_documents_authenticated_redis_url():
+    """Verify backend/.env.example documents an authenticated REDIS_URL."""
+    env_example_path = Path(__file__).resolve().parents[1] / ".env.example"
+    redis_url_value = None
+    for line in env_example_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("REDIS_URL="):
+            redis_url_value = stripped.split("=", 1)[1].strip()
+            break
+
+    assert redis_url_value is not None, "REDIS_URL must be documented in backend/.env.example"
+    parsed = urlsplit(redis_url_value)
+    assert parsed.scheme in {"redis", "rediss"}
+    assert parsed.password, "REDIS_URL in backend/.env.example must include password credentials"
+
+
+@pytest.mark.asyncio
+async def test_init_redis_authentication_error_falls_back_without_leaking_password(
+    caplog, capsys
+):
+    secret_password = "super_secret_redis_pw_123"
+    failing_client = AsyncMock()
+    failing_client.ping.side_effect = aioredis.AuthenticationError(
+        f"NOAUTH Authentication required ({secret_password})"
+    )
+    failing_client.aclose = AsyncMock()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="cache"),
+        patch.object(cache.settings, "redis_url", f"redis://:{secret_password}@localhost:6379/0"),
+        patch("cache.aioredis.from_url", return_value=failing_client),
+    ):
+        result = await cache.init_redis()
+
+    assert result is None
+    assert cache.redis_client is None
+    failing_client.aclose.assert_awaited_once()
+
+    stdout = capsys.readouterr().out
+    assert "authentication failed" in caplog.text.lower()
+    assert "authentication failed" in stdout.lower()
+    assert secret_password not in caplog.text
+    assert secret_password not in stdout
+
+
+@pytest.mark.asyncio
+async def test_init_redis_redacts_credentials_from_error_logs(caplog, capsys):
+    secret_password = "my_secret_conn_pw_456"
+    failing_client = AsyncMock()
+    failing_client.ping.side_effect = aioredis.ConnectionError(
+        f"Error connecting to redis://:{secret_password}@localhost:6379/0"
+    )
+    failing_client.aclose = AsyncMock()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="cache"),
+        patch.object(cache.settings, "redis_url", f"redis://:{secret_password}@localhost:6379/0"),
+        patch("cache.aioredis.from_url", return_value=failing_client),
+    ):
+        result = await cache.init_redis()
+
+    assert result is None
+    assert cache.redis_client is None
+    failing_client.aclose.assert_awaited_once()
+
+    stdout = capsys.readouterr().out
+    assert secret_password not in caplog.text
+    assert secret_password not in stdout
+    assert "***" in caplog.text
+    assert "***" in stdout
