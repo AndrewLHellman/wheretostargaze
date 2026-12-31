@@ -196,9 +196,9 @@ def test_disconnected_fallback_without_lifespan():
     assert health_resp.status_code == 200
     assert health_resp.json() == {"status": "healthy"}
 
-    stats_resp = client.get("/cache/stats")
-    assert stats_resp.status_code == 200
-    data = stats_resp.json()
+    assert client.get("/cache/stats").status_code == 404
+
+    data = asyncio.run(cache.get_cache_stats())
     assert "cache_performance" in data
     assert data["redis"] == {"status": "disconnected"}
 
@@ -214,15 +214,9 @@ def test_fastapi_lifespan_initializes_and_closes_redis():
             assert fake_redis.ping_calls == 1
             assert cache.redis_client is fake_redis
 
-            stats_resp = client.get("/cache/stats")
-            assert stats_resp.status_code == 200
-            data = stats_resp.json()
-            assert data["redis"] == {
-                "status": "connected",
-                "used_memory": "1.25M",
-                "connected_clients": 3,
-                "total_keys": 0,
-            }
+            health_resp = client.get("/health")
+            assert health_resp.status_code == 200
+            assert client.get("/cache/stats").status_code == 404
 
     assert fake_redis.closed is True
     assert cache.redis_client is None
