@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useId, useState } from 'react'
 import { SpotResponse } from '@/lib/types'
 import { useSharedUserLocation } from './UserLocationProvider'
 import Spinner from './Spinner'
@@ -39,14 +39,28 @@ export default function SettingsMenu({ sidebar = false, onResponse }: SettingsMe
   const [prefs, setPrefs] = useState<MapPrefs>(DEFAULT_PREFS)
   const [loading, setLoading] = useState<boolean>(false)
 
-  const { location: userLocation } = useSharedUserLocation()
+  const { location: userLocation, onLocationChange } = useSharedUserLocation()
+  const latInputId = useId()
+  const lngInputId = useId()
+  const locationErrorId = useId()
+  const [latInput, setLatInput] = useState<string>('')
+  const [lngInput, setLngInput] = useState<string>('')
+  const [locationError, setLocationError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (userLocation) {
+      setLatInput(userLocation.lat.toFixed(4))
+      setLngInput(userLocation.lng.toFixed(4))
+      setLocationError(null)
+    }
+  }, [userLocation])
 
   useEffect(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY)
       if (raw) {
         const loaded = JSON.parse(raw)
-        const validLayers: Record<LayerKey, LayerPref> = {} as any
+        const validLayers: Partial<Record<LayerKey, LayerPref>> = {}
         const validKeys: LayerKey[] = ['cloudCoverage', 'treeDensity', 'lightPollution']
         validKeys.forEach(key => {
           if (loaded.layers?.[key]) validLayers[key] = loaded.layers[key]
@@ -76,6 +90,33 @@ export default function SettingsMenu({ sidebar = false, onResponse }: SettingsMe
     onResponse(null)
   }
 
+  function handleApplyLocation(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const trimmedLat = latInput.trim()
+    const trimmedLng = lngInput.trim()
+
+    if (!trimmedLat || !trimmedLng) {
+      setLocationError('Enter both latitude (-90 to 90) and longitude (-180 to 180).')
+      return
+    }
+
+    const parsedLat = Number(trimmedLat)
+    const parsedLng = Number(trimmedLng)
+
+    if (!Number.isFinite(parsedLat) || parsedLat < -90 || parsedLat > 90) {
+      setLocationError('Latitude must be a number between -90 and 90.')
+      return
+    }
+
+    if (!Number.isFinite(parsedLng) || parsedLng < -180 || parsedLng > 180) {
+      setLocationError('Longitude must be a number between -180 and 180.')
+      return
+    }
+
+    setLocationError(null)
+    onLocationChange({ lat: parsedLat, lng: parsedLng })
+  }
+
   /** Wait only for the heatmap tiles to finish (HeatmapLayer dispatches `heatmap:ready`). */
   function waitForHeatmapReady(timeoutMs = 8000) {
     return new Promise<void>(resolve => {
@@ -83,7 +124,7 @@ export default function SettingsMenu({ sidebar = false, onResponse }: SettingsMe
       const finish = () => {
         if (done) return
         done = true
-        window.removeEventListener('heatmap:ready', finish as any)
+        window.removeEventListener('heatmap:ready', finish)
         resolve()
       }
       window.addEventListener('heatmap:ready', finish, { once: true })
@@ -136,11 +177,11 @@ export default function SettingsMenu({ sidebar = false, onResponse }: SettingsMe
   const segOff = 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300'
 
   const containerBase = sidebar
-    ? 'h-full overflow-auto p-2 flex flex-col bg-gray-900 text-white'
+    ? 'p-2 flex flex-col bg-gray-900 text-white'
     : 'mt-2 w-80 bg-white/95 dark:bg-black/90 rounded-md shadow-lg border border-gray-200 p-3'
 
   return (
-    <div className={sidebar ? 'h-full w-full' : 'fixed top-4 right-4 z-[1000]'}>
+    <div className={sidebar ? 'w-full' : 'fixed top-4 right-4 z-[1000]'}>
       {!sidebar && (
         <button
           aria-label='Open preferences'
@@ -273,11 +314,69 @@ export default function SettingsMenu({ sidebar = false, onResponse }: SettingsMe
             })}
           </div>
 
+          {/* Starting Location */}
+          <form onSubmit={handleApplyLocation} noValidate className='mb-3'>
+            <fieldset className='rounded-md border border-white/10 p-2.5 bg-gray-800/40'>
+              <legend className='px-1 text-xs font-semibold text-gray-200'>Starting Location</legend>
+              <div className='grid grid-cols-2 gap-2 mt-1'>
+                <div>
+                  <label htmlFor={latInputId} className='block text-xs text-gray-300 mb-1'>
+                    Latitude
+                  </label>
+                  <input
+                    id={latInputId}
+                    type='text'
+                    inputMode='decimal'
+                    placeholder='e.g. 38.9452'
+                    value={latInput}
+                    onChange={e => {
+                      setLatInput(e.target.value)
+                      if (locationError) setLocationError(null)
+                    }}
+                    aria-invalid={locationError ? 'true' : undefined}
+                    aria-describedby={locationError ? locationErrorId : undefined}
+                    className='w-full rounded bg-gray-800 border border-gray-700 px-2 py-1 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-500'
+                  />
+                </div>
+                <div>
+                  <label htmlFor={lngInputId} className='block text-xs text-gray-300 mb-1'>
+                    Longitude
+                  </label>
+                  <input
+                    id={lngInputId}
+                    type='text'
+                    inputMode='decimal'
+                    placeholder='e.g. -92.3288'
+                    value={lngInput}
+                    onChange={e => {
+                      setLngInput(e.target.value)
+                      if (locationError) setLocationError(null)
+                    }}
+                    aria-invalid={locationError ? 'true' : undefined}
+                    aria-describedby={locationError ? locationErrorId : undefined}
+                    className='w-full rounded bg-gray-800 border border-gray-700 px-2 py-1 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-500'
+                  />
+                </div>
+              </div>
+              {locationError && (
+                <p id={locationErrorId} role='alert' className='mt-1.5 text-xs text-red-400'>
+                  {locationError}
+                </p>
+              )}
+              <button
+                type='submit'
+                className={`${btnBase} mt-2 w-full bg-purple-600 text-white py-1.5 text-xs`}
+              >
+                Set location
+              </button>
+            </fieldset>
+          </form>
+
           <div className='flex flex-col gap-2'>
             {/* Location warning */}
             {!userLocation && (
               <div className='text-xs text-yellow-500 bg-yellow-500/10 p-2 rounded border border-yellow-500/30'>
-                ⚠️ Location access required. Please enable location in your browser.
+                Location required. Enter coordinates above, use &ldquo;Set location to map center&rdquo;, or right-click on the map.
               </div>
             )}
 

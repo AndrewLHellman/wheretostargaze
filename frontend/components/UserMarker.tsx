@@ -25,5 +25,12 @@ export default function UserMarker({ position, color = '#1e6dff' }: UserMarkerPr
     iconAnchor: [14, 14], // center the icon on the coordinate
   })
 
-  return <Marker position={position} icon={icon} />
+  return (
+    <Marker
+      position={position}
+      icon={icon}
+      alt='Your selected location'
+      title='Your selected location'
+    />
+  )
 }
