@@ -1,4 +1,5 @@
 import pytest
+from unittest.mock import AsyncMock, patch
 from fastapi import status
 
 def test_root_endpoint(client):
@@ -13,12 +14,42 @@ def test_health_endpoint(client):
     assert response.status_code == status.HTTP_200_OK
     assert response.json() == {"status": "healthy"}
 
-def test_cache_stats_endpoint(client):
-    """Test cache stats endpoint"""
-    response = client.get("/cache/stats")
-    assert response.status_code == status.HTTP_200_OK
-    data = response.json()
-    assert "status" in data
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/debug/test-location",
+        "/debug/dataset",
+        "/debug/tree-density",
+        "/cache/stats",
+    ],
+)
+def test_removed_diagnostic_routes_return_404(client, path):
+    """Removed debug and cache-stats routes must return 404 and never leak tracebacks"""
+    response = client.get(path)
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert "Traceback (most recent call last):" not in response.text
+
+def test_get_spots_500_does_not_leak_exception(client, sample_radius_request):
+    """HTTP 500 from /api/spots must return a generic error without leaking exception details"""
+    secret_error = "sensitive internal path /srv/secrets/db.sqlite"
+    with patch("main.get_search_area", new=AsyncMock(side_effect=RuntimeError(secret_error))):
+        response = client.post("/api/spots", json=sample_radius_request)
+
+    assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert response.json() == {"detail": "Internal server error"}
+    assert secret_error not in response.text
+    assert "Traceback (most recent call last):" not in response.text
+
+def test_get_astronomy_500_does_not_leak_exception(client):
+    """HTTP 500 from /api/astronomy must return a generic error without leaking exception details"""
+    secret_error = "sensitive upstream astronomy token abc123"
+    with patch("main.get_astronomy_details", new=AsyncMock(side_effect=RuntimeError(secret_error))):
+        response = client.get("/api/astronomy", params={"latitude": 38.9634, "longitude": -92.3293})
+
+    assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert response.json() == {"detail": "Internal server error"}
+    assert secret_error not in response.text
+    assert "Traceback (most recent call last):" not in response.text
 
 def test_get_spots_with_drive_time(client, sample_request):
     """Test getting spots with drive time"""

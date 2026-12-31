@@ -22,7 +22,6 @@ from services.light_pollution import (
     get_quality_description,
     load_light_pollution_data,
     close_light_pollution_data,
-    get_dataset_info
 )
 from services.places import (
     calculate_stargazing_score,
@@ -35,13 +34,12 @@ from services.cloud_cover_strategy import (
     estimate_api_calls,
     interpolate_cloud_cover_for_points,
 )
-from cache import get_cache_stats, cache_stats, init_redis, close_redis, _get_redis_client
+from cache import cache_stats, init_redis, close_redis, _get_redis_client
 from services.get_astronomy_details import get_astronomy_details
 from collections import deque
 import hmac
 import math
 import time
-import traceback
 import logging
 import asyncio
 from datetime import datetime
@@ -661,10 +659,11 @@ async def get_stargazing_spots(request: SpotRequest):
             search_area=polygon_to_geojson(polygon),
             grid_spacing_degrees=grid_spacing_degrees,
         )
-    except Exception as e:
-        print(f"Error: {str(e)}")
-        print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error finding stargazing spots")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/")
 async def root():
@@ -673,10 +672,6 @@ async def root():
 @app.get("/health")
 async def health():
     return {"status": "healthy"}
-
-@app.get("/cache/stats")
-async def get_cache_stats_endpoint():
-    return await get_cache_stats()
 
 @app.get("/api/astronomy")
 async def get_astronomy(latitude: float, longitude: float, date: str = None, time: str = "20:00:00"):
@@ -687,62 +682,11 @@ async def get_astronomy(latitude: float, longitude: float, date: str = None, tim
     try:
         celestial_bodies = await get_astronomy_details(latitude, longitude, date, time)
         return {"celestial_bodies": celestial_bodies}
-    except Exception as e:
-        logger.error(f"Error fetching astronomy details: {e}")
-        print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.get("/debug/dataset")
-async def debug_dataset():
-    """Get information about the light pollution dataset"""
-    return get_dataset_info()
-
-@app.get("/debug/tree-density")
-async def debug_tree_density(lat: float = 38.9634, lon: float = -92.3293):
-    """Test tree density lookup for a specific location"""
-    try:
-        from services.tree_density import get_tree_density_score, _tree_dataset_stats
-
-        score = await get_tree_density_score(lat, lon)
-
-        return {
-            "location": {"lat": lat, "lon": lon},
-            "tree_density_score": score,
-            "interpretation": {
-                "score": score,
-                "description": "0=no trees, 0.3=open, 0.6=moderate, 1.0=dense forest"
-            },
-            "dataset_info": _tree_dataset_stats if _tree_dataset_stats else {"status": "not_loaded"}
-        }
-    except Exception as e:
-        logger.error(f"Error testing tree density: {e}")
-        return {
-            "error": str(e),
-            "traceback": traceback.format_exc()
-        }
-
-@app.get("/debug/test-location")
-async def debug_test_location(lat: float = 38.9634, lon: float = -92.3293):
-    """Test light pollution lookup for a specific location"""
-    try:
-        score = await get_light_pollution_score(lat, lon)
-        from services.light_pollution import pollution_score_to_bortle
-        bortle = pollution_score_to_bortle(score)
-        description = get_quality_description(score)
-
-        return {
-            "location": {"lat": lat, "lon": lon},
-            "pollution_score": score,
-            "bortle_scale": bortle,
-            "description": description,
-            "dataset_info": get_dataset_info()
-        }
-    except Exception as e:
-        logger.error(f"Error testing location: {e}")
-        return {
-            "error": str(e),
-            "traceback": traceback.format_exc()
-        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error fetching astronomy details")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 class CustomSpotBody(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)

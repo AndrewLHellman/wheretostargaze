@@ -95,10 +95,14 @@ describe('/api/astro route rounding and caching', () => {
 
     const { GET } = await import('./route')
 
-    // 1) USNO 503 -> 500 response, not cached
+    // 1) USNO 503 -> 500 response, not cached, generic error message
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const resErr = await GET(new NextRequest('http://localhost:3000/api/astro?lat=38.95&lon=-92.33&mode=tonight'))
     expect(resErr.status).toBe(500)
     expect(resErr.headers.get('Cache-Control')).toBeNull()
+    expect(await resErr.json()).toEqual({ error: 'Internal server error' })
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
+    consoleErrorSpy.mockRestore()
 
     // 2) USNO empty sundata -> empty events, not cached
     const resEmpty = await GET(new NextRequest('http://localhost:3000/api/astro?lat=38.95&lon=-92.33&mode=tonight'))
@@ -114,5 +118,24 @@ describe('/api/astro route rounding and caching', () => {
     )
     const bodyOk = await resOk.json()
     expect(bodyOk.events.length).toBeGreaterThan(0)
+  })
+
+  it('logs internal errors server-side and never leaks raw exception messages on HTTP 500', async () => {
+    const secretMessage = 'ECONNREFUSED /internal/secret/path:5432'
+    const fetchMock = vi.fn(async () => {
+      throw new Error(secretMessage)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const { GET } = await import('./route')
+    const res = await GET(new NextRequest('http://localhost:3000/api/astro?lat=38.95&lon=-92.33&mode=tonight'))
+
+    expect(res.status).toBe(500)
+    const text = await res.text()
+    expect(JSON.parse(text)).toEqual({ error: 'Internal server error' })
+    expect(text).not.toContain(secretMessage)
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1)
+    expect(consoleErrorSpy.mock.calls[0][1]).toBeInstanceOf(Error)
   })
 })

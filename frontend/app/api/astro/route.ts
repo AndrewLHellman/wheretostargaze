@@ -295,7 +295,8 @@ export async function GET(req: NextRequest) {
       }
     }
     return NextResponse.json({ events });
-  } catch (err: any) {
-    return NextResponse.json({ error: err?.message ?? "Internal error" }, { status: 500 });
+  } catch (err: unknown) {
+    console.error("Error in /api/astro:", err);
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

@@ -348,4 +348,5 @@ def test_stage_error_returns_http_500():
         )
 
     assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
-    assert "tree raster failed" in response.json()["detail"]
+    assert response.json()["detail"] == "Internal server error"
+    assert "tree raster failed" not in response.text
