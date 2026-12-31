@@ -216,7 +216,7 @@ async def get_tree_density_scores_batch(points: List[Tuple[float, float]]) -> Li
     try:
         scores = [0.0] * len(points)
         miss_indices: Optional[List[int]] = None
-        redis_client = cache.redis_client
+        redis_client = cache._get_redis_client()
         cache_keys = None
 
         if redis_client is not None:
@@ -229,7 +229,7 @@ async def get_tree_density_scores_batch(points: List[Tuple[float, float]]) -> Li
                 for lat, lon in points
             ]
             try:
-                cached_values = redis_client.mget(cache_keys)
+                cached_values = await redis_client.mget(cache_keys)
                 miss_indices = []
                 for idx, cached_val in enumerate(cached_values):
                     if cached_val is not None:
@@ -262,14 +262,14 @@ async def get_tree_density_scores_batch(points: List[Tuple[float, float]]) -> Li
         if redis_client is not None and cache_keys is not None:
             write_indices = range(len(points)) if miss_indices is None else miss_indices
             try:
-                pipe = redis_client.pipeline()
-                for idx in write_indices:
-                    pipe.setex(
-                        cache_keys[idx],
-                        TREE_DENSITY_CACHE_TTL_SECONDS,
-                        json.dumps(scores[idx]),
-                    )
-                pipe.execute()
+                async with redis_client.pipeline() as pipe:
+                    for idx in write_indices:
+                        pipe.setex(
+                            cache_keys[idx],
+                            TREE_DENSITY_CACHE_TTL_SECONDS,
+                            json.dumps(scores[idx]),
+                        )
+                    await pipe.execute()
             except Exception as e:
                 logger.error(f"Cache write error in batch tree density lookup: {e}")
                 cache_stats.record_error()

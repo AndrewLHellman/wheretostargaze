@@ -73,12 +73,22 @@ class FakePipeline:
         self.fail_on_execute = fail_on_execute
         self.ops = []
         self.executed = False
+        self.entered = False
+        self.exited = False
+
+    async def __aenter__(self):
+        self.entered = True
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.exited = True
+        return False
 
     def setex(self, key: str, ttl: int, value: str):
         self.ops.append((key, ttl, value))
         return self
 
-    def execute(self):
+    async def execute(self):
         self.executed = True
         if self.fail_on_execute:
             raise RuntimeError("Redis pipeline error")
@@ -95,14 +105,14 @@ class FakeRedis:
         self.mget_calls = []
         self.pipelines = []
 
-    def get(self, key: str):
+    async def get(self, key: str):
         return self.store.get(key)
 
-    def setex(self, key: str, ttl: int, value: str):
+    async def setex(self, key: str, ttl: int, value: str):
         self.store[key] = value
         return True
 
-    def mget(self, keys):
+    async def mget(self, keys):
         self.mget_calls.append(list(keys))
         if self.fail_mget:
             raise RuntimeError("Redis mget error")
@@ -266,15 +276,18 @@ async def test_batch_redis_caching_mget_and_pipeline(
     assert len(fake_redis.mget_calls) == 1
     assert sample_coord_counts == [2]  # Only misses sampled
     assert len(fake_redis.pipelines) == 1
+    assert fake_redis.pipelines[0].entered is True
+    assert fake_redis.pipelines[0].exited is True
     assert fake_redis.pipelines[0].executed is True
     assert len(fake_redis.pipelines[0].ops) == 2
     for key, ttl, _val in fake_redis.pipelines[0].ops:
         assert key.startswith("tree_density:")
-        assert ttl == 31536000
+        assert ttl == td.TREE_DENSITY_CACHE_TTL_SECONDS
 
     stats = cache.cache_stats.get_stats()
     assert stats["hits"] == 1
     assert stats["misses"] == 2
+    assert stats["errors"] == 0
 
     # Second batch call: all 3 points hit cache, no raster sampling
     scores2 = await td.get_tree_density_scores_batch([p0, p1, p2])
@@ -284,6 +297,111 @@ async def test_batch_redis_caching_mget_and_pipeline(
     stats_after = cache.cache_stats.get_stats()
     assert stats_after["hits"] == 4
     assert stats_after["misses"] == 2
+    assert stats_after["errors"] == 0
+
+    # Repeated warm batch call achieves 100% cache hit rate with 0 extra sampling
+    cache.cache_stats.reset()
+    scores3 = await td.get_tree_density_scores_batch([p0, p1, p2])
+    assert scores3 == scores1
+    assert sample_coord_counts == [2]
+    warm_stats = cache.cache_stats.get_stats()
+    assert warm_stats["hits"] == 3
+    assert warm_stats["misses"] == 0
+    assert warm_stats["errors"] == 0
+    assert warm_stats["hit_rate_percent"] == 100.0
+
+
+@pytest.mark.asyncio
+async def test_batch_redis_decode_error_falls_back_to_sampling(
+    synthetic_tree_density_dataset, monkeypatch
+):
+    """Verify corrupted cached values fall back to raster sampling and are rewritten."""
+    fake_redis = FakeRedis()
+    monkeypatch.setattr(cache, "redis_client", fake_redis)
+    cache.cache_stats.reset()
+
+    real_ds = synthetic_tree_density_dataset
+    sample_coord_counts = []
+
+    class SpyDatasetProxy:
+        def __init__(self, ds):
+            self._ds = ds
+
+        @property
+        def crs(self):
+            return self._ds.crs
+
+        @property
+        def dtypes(self):
+            return self._ds.dtypes
+
+        @property
+        def nodata(self):
+            return self._ds.nodata
+
+        def sample(self, xy, *args, **kwargs):
+            coords = list(xy)
+            sample_coord_counts.append(len(coords))
+            return self._ds.sample(coords, *args, **kwargs)
+
+    monkeypatch.setattr(td, "_tree_density_dataset", SpyDatasetProxy(real_ds))
+
+    p0 = _pixel_center_latlon(real_ds, 0, 0)  # 0.0
+    p1 = _pixel_center_latlon(real_ds, 0, 1)  # 0.5
+    p0_key = cache.generate_cache_key("tree_density:get_tree_density_score", p0[0], p0[1])
+    p1_key = cache.generate_cache_key("tree_density:get_tree_density_score", p1[0], p1[1])
+    fake_redis.store[p0_key] = "not-valid-json"
+    fake_redis.store[p1_key] = json.dumps(0.5)
+
+    scores = await td.get_tree_density_scores_batch([p0, p1])
+    assert scores == pytest.approx([0.0, 0.5])
+    assert sample_coord_counts == [1]
+    assert fake_redis.store[p0_key] == json.dumps(0.0)
+    stats = cache.cache_stats.get_stats()
+    assert stats["hits"] == 1
+    assert stats["misses"] == 1
+    assert stats["errors"] == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_redis_event_loop_mismatch_fallback(
+    synthetic_tree_density_dataset, monkeypatch
+):
+    """Verify _get_redis_client guards against mismatched and closed event loops."""
+    ds = synthetic_tree_density_dataset
+    p0 = _pixel_center_latlon(ds, 0, 0)  # 0.0
+    p1 = _pixel_center_latlon(ds, 0, 1)  # 0.5
+
+    other_loop = asyncio.new_event_loop()
+    try:
+        # Case 1: managed client bound to a different (open) event loop
+        fake_redis = FakeRedis()
+        cache.cache_stats.reset()
+        monkeypatch.setattr(cache, "redis_client", fake_redis)
+        monkeypatch.setattr(cache, "_managed_client", fake_redis)
+        monkeypatch.setattr(cache, "_redis_client_loop", other_loop)
+
+        scores = await td.get_tree_density_scores_batch([p0, p1])
+        assert scores == pytest.approx([0.0, 0.5])
+        assert fake_redis.mget_calls == []
+        assert fake_redis.pipelines == []
+        assert cache.cache_stats.get_stats()["errors"] == 0
+    finally:
+        other_loop.close()
+
+    # Case 2: managed client bound to a closed event loop resets cleanly
+    fake_redis_closed = FakeRedis()
+    cache.cache_stats.reset()
+    monkeypatch.setattr(cache, "redis_client", fake_redis_closed)
+    monkeypatch.setattr(cache, "_managed_client", fake_redis_closed)
+    monkeypatch.setattr(cache, "_redis_client_loop", other_loop)
+
+    scores = await td.get_tree_density_scores_batch([p0, p1])
+    assert scores == pytest.approx([0.0, 0.5])
+    assert fake_redis_closed.mget_calls == []
+    assert fake_redis_closed.pipelines == []
+    assert cache.redis_client is None
+    assert cache.cache_stats.get_stats()["errors"] == 0
 
 
 @pytest.mark.asyncio
