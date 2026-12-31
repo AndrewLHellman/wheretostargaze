@@ -3,17 +3,35 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 import threading
 from datetime import datetime
 from functools import wraps
 from typing import Any, Callable, Optional
+from urllib.parse import unquote, urlsplit
 
 import redis.asyncio as aioredis
-from redis.exceptions import RedisError
+from redis.exceptions import AuthenticationError, RedisError
 
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+_REDIS_URL_CREDENTIALS_RE = re.compile(r"(rediss?://[^:@/\s]*:)[^@/\s]+(@)")
+
+
+def _redact_redis_credentials(message: str) -> str:
+    """Redact Redis URL credentials and configured Redis password from error messages."""
+    redacted = _REDIS_URL_CREDENTIALS_RE.sub(r"\1***\2", message)
+    try:
+        parsed_password = urlsplit(settings.redis_url).password
+    except ValueError:
+        parsed_password = None
+    if parsed_password:
+        for candidate in {parsed_password, unquote(parsed_password)}:
+            if candidate:
+                redacted = redacted.replace(candidate, "***")
+    return redacted
 
 # Cache statistics tracking
 class CacheStats:
@@ -140,15 +158,31 @@ async def init_redis() -> Optional[aioredis.Redis]:
         print("✓ Redis connected successfully")
         logger.info("Redis connected successfully")
         return redis_client
+    except AuthenticationError:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+        auth_msg = "⚠ Redis authentication failed: check REDIS_URL credentials"
+        print(auth_msg)  # Keep print for startup visibility
+        print("  Running without cache")
+        logger.error(auth_msg)
+        logger.warning("  Running without cache")
+        redis_client = None
+        _managed_client = None
+        _redis_client_loop = None
+        return None
     except (RedisError, OSError, asyncio.TimeoutError) as e:
         if client is not None:
             try:
                 await client.aclose()
             except Exception:
                 pass
-        print(f"⚠ Redis connection failed: {e}")  # Keep print for startup visibility
+        safe_error = _redact_redis_credentials(str(e))
+        print(f"⚠ Redis connection failed: {safe_error}")  # Keep print for startup visibility
         print("  Running without cache")
-        logger.warning(f"⚠ Redis connection failed: {e}")
+        logger.warning(f"⚠ Redis connection failed: {safe_error}")
         logger.warning("  Running without cache")
         redis_client = None
         _managed_client = None
@@ -225,7 +259,7 @@ def cache_response(ttl_seconds: int = 3600, prefix: str = "cache"):
                     cache_stats.record_hit(func.__name__)
                     return json.loads(cached)
             except Exception as e:
-                logger.error(f"Cache error: {e}")
+                logger.error(f"Cache error: {_redact_redis_credentials(str(e))}")
                 cache_stats.record_error()
                 # If cache read fails, still return the result
                 return await func(*args, **kwargs)
@@ -243,7 +277,7 @@ def cache_response(ttl_seconds: int = 3600, prefix: str = "cache"):
                     json.dumps(result, default=str)  # default=str handles non-serializable types
                 )
             except Exception as e:
-                logger.error(f"Cache error: {e}")
+                logger.error(f"Cache error: {_redact_redis_credentials(str(e))}")
                 cache_stats.record_error()
 
             return result
@@ -314,6 +348,6 @@ async def get_cache_stats() -> dict:
             "total_keys": total_keys,
         }
     except Exception as e:
-        stats["redis"] = {"status": "error", "message": str(e)}
+        stats["redis"] = {"status": "error", "message": _redact_redis_credentials(str(e))}
 
     return stats
