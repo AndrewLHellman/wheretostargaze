@@ -53,6 +53,7 @@ from config import settings
 import os
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
+from starlette.responses import JSONResponse
 import json
 
 # Create (or open) a database file
@@ -123,36 +124,149 @@ class CacheStatsMiddleware(BaseHTTPMiddleware):
 
         return response
 
+MAX_REQUEST_BODY_BYTES = 64 * 1024  # 64 KiB
+MAX_LOGGED_BODY_CHARS = 1024  # 1 KiB
+SENSITIVE_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+})
+
+
+def _sanitize_log_value(value: str) -> str:
+    """Escape control and non-printable characters to prevent log injection."""
+    escaped: list[str] = []
+    for ch in value:
+        code = ord(ch)
+        if ch == "\r":
+            escaped.append("\\r")
+        elif ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\t":
+            escaped.append("\\t")
+        elif code < 0x20 or code == 0x7F or not ch.isprintable():
+            if code <= 0xFF:
+                escaped.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                escaped.append(f"\\u{code:04x}")
+            else:
+                escaped.append(f"\\U{code:08x}")
+        else:
+            escaped.append(ch)
+    return "".join(escaped)
+
+
+def _redact_headers(headers) -> dict[str, str]:
+    """Redact sensitive header values and sanitize keys/values for safe logging."""
+    redacted: dict[str, str] = {}
+    for key, value in headers.items():
+        safe_key = _sanitize_log_value(str(key))
+        if str(key).lower() in SENSITIVE_HEADERS:
+            redacted[safe_key] = "[REDACTED]"
+        else:
+            redacted[safe_key] = _sanitize_log_value(str(value))
+    return redacted
+
+
+def _format_body_preview(
+    body: bytes,
+    max_chars: int = MAX_LOGGED_BODY_CHARS,
+) -> tuple[str, bool]:
+    """Decode, single-line format, sanitize, and truncate a request body for logging."""
+    decoded = body.decode("utf-8", errors="replace")
+    is_json = False
+    try:
+        parsed = json.loads(decoded)
+        rendered = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
+        is_json = True
+    except json.JSONDecodeError:
+        rendered = decoded
+
+    truncated_input = len(rendered) > max_chars
+    sanitized = _sanitize_log_value(rendered[: max_chars + 1] if truncated_input else rendered)
+    if truncated_input or len(sanitized) > max_chars:
+        sanitized = f"{sanitized[:max_chars]}... [truncated, {len(body)} bytes total]"
+    return sanitized, is_json
+
+
 class RequestLoggingMiddleware(BaseHTTPMiddleware):
+    def __init__(
+        self,
+        app,
+        max_body_bytes: int = MAX_REQUEST_BODY_BYTES,
+        max_logged_body_chars: int = MAX_LOGGED_BODY_CHARS,
+    ):
+        super().__init__(app)
+        self.max_body_bytes = max_body_bytes
+        self.max_logged_body_chars = max_logged_body_chars
+
     async def dispatch(self, request: Request, call_next):
+        safe_method = _sanitize_log_value(request.method)
+        safe_path = _sanitize_log_value(request.url.path)
+
         # Log request details
-        logger.info(f"Request: {request.method} {request.url.path}")
+        logger.info(f"Request: {safe_method} {safe_path}")
 
-        # Log headers (optional)
-        logger.debug(f"Headers: {dict(request.headers)}")
+        # Log redacted headers at DEBUG level only
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"Headers: {_redact_headers(request.headers)}")
 
-        # Log body for POST/PUT/PATCH requests
-        if request.method in ["POST", "PUT", "PATCH"]:
+        # Bound and log body for POST/PUT/PATCH requests
+        if request.method in {"POST", "PUT", "PATCH"}:
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    if int(content_length) > self.max_body_bytes:
+                        logger.warning(
+                            f"Rejected oversized request body: {safe_method} {safe_path} "
+                            f"(content-length={_sanitize_log_value(content_length)} > {self.max_body_bytes})"
+                        )
+                        return JSONResponse(
+                            status_code=413,
+                            content={"detail": "Request body too large"},
+                        )
+                except ValueError:
+                    pass
+
             try:
-                body = await request.body()
-                # Decode and log the body
-                if body:
-                    try:
-                        body_json = json.loads(body.decode())
-                        logger.info(f"Request Body: {json.dumps(body_json, indent=2)}")
-                    except json.JSONDecodeError:
-                        logger.info(f"Request Body (raw): {body.decode()}")
-                    finally:
-                        # Help garbage collector by clearing references
-                        body_json = None
+                chunks = bytearray()
+                async for chunk in request.stream():
+                    if len(chunks) + len(chunk) > self.max_body_bytes:
+                        logger.warning(
+                            f"Rejected oversized streamed request body: {safe_method} {safe_path} "
+                            f"(limit={self.max_body_bytes} bytes)"
+                        )
+                        return JSONResponse(
+                            status_code=413,
+                            content={"detail": "Request body too large"},
+                        )
+                    chunks.extend(chunk)
+                body = bytes(chunks)
 
-                # IMPORTANT: Create a new request with the body for downstream processing
+                if body:
+                    preview, is_json = _format_body_preview(body, self.max_logged_body_chars)
+                    if is_json:
+                        logger.info(f"Request Body: {preview}")
+                    else:
+                        logger.info(f"Request Body (raw): {preview}")
+
+                # Preserve the full body for downstream handlers
+                request._body = body
+                body_sent = False
+
                 async def receive():
-                    return {"type": "http.request", "body": body}
+                    nonlocal body_sent
+                    if not body_sent:
+                        body_sent = True
+                        return {"type": "http.request", "body": body, "more_body": False}
+                    return {"type": "http.request", "body": b"", "more_body": False}
 
                 request._receive = receive
             except Exception as e:
-                logger.error(f"Error reading request body: {e}")
+                logger.error(f"Error reading request body: {_sanitize_log_value(str(e))}")
 
         response = await call_next(request)
         return response
