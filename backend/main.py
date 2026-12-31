@@ -483,7 +483,8 @@ async def get_stargazing_spots(request: SpotRequest):
                 pollution_weight=relative_pollution_weight,
                 cloud_weight=relative_cloud_weight,
                 tree_weight=relative_tree_weight,
-                max_spots=10
+                max_spots=10,
+                polygon=polygon,
             ),
             _get_custom_spot_cloud_covers(
                 custom_spot_points,
